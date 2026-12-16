@@ -1,0 +1,19 @@
+Observed on 9 October 2026 using current ViperCore debug object code.
+
+Storage file identity changed: true
+Stale scan still accepted: true
+Fake Trash callback reached: true
+Fixture file still exists: true
+Incomplete inventory offered leftover count: 1
+Incomplete inventory marked exact: true
+Incomplete inventory default-selectable: true
+
+The Trash callback is a no-op. Fixture contents remain present when checked.
+Only the fixture directory created by the probe is deleted at exit.
+
+Invocation from the repository root after swift test:
+CLANG_MODULE_CACHE_PATH=/tmp/viper-audit-module-cache swiftc -parse-as-library -I .build/debug docs/audits/2026-10-09/reproduce-cleanup.swift .build/debug/ViperCore.o -o /tmp/viper-audit-reproduce
+/tmp/viper-audit-reproduce
+
+The object/module layout above is specific to the Xcode-backed SwiftPM build
+used in this audit. Adapt the module search/object paths for other toolchains.

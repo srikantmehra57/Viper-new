@@ -3,179 +3,90 @@ import ViperCore
 
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var confirmingChanges = false
     @State private var confirmingReset = false
-    private var removalHistory: [RemovalJournalEntry] {
-        Array(RemovalJournal.load(from: AppPaths.removalJournal).suffix(8).reversed())
-    }
-    private var unfinishedTransactions: [RemovalTransaction] {
-        RemovalTransactionJournal.load(from: AppPaths.removalTransactions).filter { $0.state == .inProgress }
-    }
+    private var unfinishedTransactions: [RemovalTransaction] { model.unfinishedRemovalTransactions }
+    private enum Pane: String, CaseIterable { case general = "General", files = "Files", updates = "Updates", activity = "Activity" }
+    @State private var pane = Pane.general
+
     var body: some View {
-        PageHeading("Settings", subtitle: model.settings.allowReviewedChanges
-                    ? "Reviewed changes are enabled — Viper still previews, fingerprints, revalidates, and journals every item."
-                    : "Read-only mode: scans and checks work, but nothing changes on disk.") {
-            if model.settings.allowReviewedChanges {
-                Button("Switch to read-only") { model.settings.allowReviewedChanges = false }
-                    .buttonStyle(GlowButtonStyle(.secondary))
-            } else {
-                Button("Enable reviewed changes…") { confirmingChanges = true }
-                    .buttonStyle(GlowButtonStyle(.warning))
-            }
+        PageHeading("Settings", subtitle: "Safety, scan folders, update sources, and recent activity.") {
+            Tag(text: model.settings.allowReviewedChanges ? "Reviewed changes allowed" : "Read-only",
+                color: model.settings.allowReviewedChanges ? Palette.blue : Palette.slate)
         }
-        Card {
-            Toggle("Preselect clearly rebuildable items after scans", isOn: $model.settings.preselectRebuildableItems)
-                .toggleStyle(ViperCheckboxStyle()).disabled(!model.settings.allowReviewedChanges)
-            InfoLine(text: "Keep preselection off for maximum control. Required app or package targets remain selected during an uninstall review.")
+        SegmentedTabs(options: Pane.allCases, title: \.rawValue, selection: $pane)
+        recovery
+        switch pane {
+        case .general: general
+        case .files: files
+        case .updates: updates
+        case .activity: ActivitySection()
         }
-        .confirmationDialog("Enable file-changing actions?", isPresented: $confirmingChanges, titleVisibility: .visible) {
-            Button("Enable reviewed changes") { model.settings.allowReviewedChanges = true }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Viper will be allowed to run package-manager operations and move only the items you confirm. Every filesystem item is checked again immediately before it moves — a best-effort recheck, not a guarantee.")
-        }
+    }
+
+    @ViewBuilder private var recovery: some View {
         if !model.settings.preservedJournals.isEmpty {
-            Card(color: Palette.peach) {
-                Label("A journal needs review", systemImage: "exclamationmark.triangle.fill").font(.cardTitle)
-                Text("Viper couldn’t read a journal, so it saved a copy and will not change files until you mark it reviewed.")
-                    .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+            SettingsGroup("A journal needs review",
+                          footnote: "Viper couldn’t read a journal, so it saved a copy and won’t change files until you mark it reviewed.") {
                 ForEach(model.settings.preservedJournals.sorted(), id: \.self) { path in
-                    HStack {
-                        Text(URL(fileURLWithPath: path).lastPathComponent).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Button("Reveal") { model.reveal(URL(fileURLWithPath: path)) }.buttonStyle(GlowButtonStyle(.secondary, compact: true))
+                    SettingRow(URL(fileURLWithPath: path).lastPathComponent) {
+                        Button("Reveal") { model.reveal(URL(fileURLWithPath: path)) }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
                     }
                 }
-                Button("Mark as reviewed") { model.markPreservedJournalsReviewed() }.buttonStyle(GlowButtonStyle(.warning, compact: true))
+                SettingRow("Done checking?") {
+                    Button("Mark as reviewed") { model.markPreservedJournalsReviewed() }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                }
             }
         }
         if !unfinishedTransactions.isEmpty {
-            Card(color: Palette.peach) {
-                Label("Interrupted removal needs review", systemImage: "exclamationmark.triangle.fill").font(.cardTitle)
-                Text("\(unfinishedTransactions.count) removal plan\(unfinishedTransactions.count == 1 ? " was" : "s were") not finalized. Viper or the Mac may have stopped mid-operation. Check the recorded paths and the Trash before retrying.")
-                    .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+            SettingsGroup("Interrupted removal",
+                          footnote: "\(unfinishedTransactions.count) removal plan\(unfinishedTransactions.count == 1 ? " was" : "s were") not finalized. Viper or the Mac may have stopped mid-operation. Check the recorded paths and the Trash before retrying.") {
                 ForEach(unfinishedTransactions.prefix(3)) { transaction in
-                    Text("\(transaction.name) · \(transaction.targets.filter { $0.outcome != nil }.count)/\(transaction.targets.count) outcomes · \(transaction.updatedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.system(size: 11, design: .monospaced))
-                }
-                HStack {
-                    Button("Reveal recovery journal") { model.reveal(AppPaths.removalTransactions) }.buttonStyle(GlowButtonStyle(.secondary))
-                    Button("Open Trash") { model.openTrash() }.buttonStyle(GlowButtonStyle(.secondary))
-                }
-            }
-        }
-        if !removalHistory.isEmpty {
-            Card {
-                HStack {
-                    Text("Removal history").font(.cardTitle)
-                    Spacer()
-                    Button("Reveal history file") { model.reveal(AppPaths.removalJournal) }.buttonStyle(GlowButtonStyle(.secondary, compact: true))
-                }
-                InfoLine(text: "Every cleanup and uninstall is recorded locally. Trashed items can be put back until the Trash is emptied in Finder.")
-                ForEach(removalHistory) { entry in
-                    HStack {
-                        Text(entry.name).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Text("\(entry.items.filter { $0.outcome == "Removed" }.count)/\(entry.items.count) removed · \(entry.date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+                    SettingRow(transaction.name,
+                               detail: "\(transaction.targets.filter { $0.outcome != nil }.count) of \(transaction.targets.count) recorded · \(transaction.updatedAt.formatted(date: .abbreviated, time: .shortened))") {
+                        Button("Dismiss") { model.dismissUnfinishedRemovalTransaction(transaction.id) }
+                            .buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                            .help("Records this interrupted removal in Activity and clears this notice.")
+                            .accessibilityIdentifier("settings.dismissInterruptedRemoval.\(transaction.id.uuidString)")
                     }
                 }
-            }
-        }
-        Card(color: model.settings.theme == .website ? Palette.orange : Palette.lavender) {
-            HStack(spacing: 14) {
-                ViperMark(size: 44)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Appearance").font(.cardTitle)
-                    Text(model.settings.theme.detail)
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                SegmentedTabs(options: ThemeChoice.allCases, title: \.rawValue, selection: $model.settings.theme)
-                    .accessibilityLabel("App theme")
-            }
-            InfoLine(text: "The theme changes the complete app, including navigation, cards, controls, sheets, and backgrounds. Motion still follows your Mac’s Reduce Motion setting.")
-        }
-        Card {
-            HStack {
-                Text("Saved scan folders").font(.cardTitle)
-                Spacer()
-                Button { model.addFolder(exclusion: false) } label: { Label("Add folder", systemImage: "plus") }
-                    .buttonStyle(GlowButtonStyle(.secondary)).disabled(model.scanning)
-            }
-            Text("Choose a saved folder as your Storage scan location. Each scan covers one folder and its contents.")
-                .font(.system(size: 12)).foregroundStyle(Palette.muted)
-            if model.settings.scanFolders.isEmpty { InfoLine(text: "No saved folders. Add one to start scanning.") }
-            ForEach(model.settings.scanFolders, id: \.self) { path in
-                HStack(spacing: 12) {
-                    Image(systemName: "folder.fill").font(.system(size: 13)).frame(width: 30, height: 30)
-                        .glowTile(model.selectedFolder.path == path ? Palette.mint : Palette.slate, radius: 8, glow: model.selectedFolder.path == path)
-                    Text(path).font(.system(size: 12)).lineLimit(1).truncationMode(.middle).help(path)
-                    Spacer()
-                    if model.selectedFolder.path == path {
-                        Tag(text: "IN USE", color: Palette.mint)
-                    } else {
-                        Button("Use folder") { model.selectFolder(URL(fileURLWithPath: path)) }
-                            .buttonStyle(GlowButtonStyle(.secondary, compact: true)).disabled(model.scanning)
-                    }
-                    Button { model.removeFolder(path, exclusion: false) } label: { Image(systemName: "minus.circle") }
-                        .buttonStyle(IconButtonStyle(tint: Palette.peach)).help("Remove from saved folders").accessibilityLabel("Remove \(path) from saved folders").disabled(model.scanning)
-                }.padding(.vertical, 5)
-            }
-            Toggle("Include hidden files in storage scans", isOn: $model.settings.includeHiddenFiles).toggleStyle(ViperCheckboxStyle()).disabled(model.scanning)
-            HStack {
-                Text("Largest files retained per scan")
-                Spacer()
-                Picker("Largest files retained", selection: $model.settings.storageResultLimit) {
-                    Text("100").tag(100)
-                    Text("500").tag(500)
-                    Text("1,000").tag(1_000)
-                }.labelsHidden().frame(width: 120).disabled(model.scanning)
-            }.font(.system(size: 12))
-            InfoLine(text: "Higher limits make search and category filtering more useful, but retain more file metadata in memory until the next scan or app quit.")
-        }
-        Card {
-            HStack {
-                Text("Excluded folders").font(.cardTitle)
-                Spacer()
-                Button { model.addFolder(exclusion: true) } label: { Label("Add exclusion", systemImage: "plus") }
-                    .buttonStyle(GlowButtonStyle(.secondary)).disabled(model.scanning)
-            }
-            InfoLine(text: "Storage scans skip these folders and their contents. Removing an entry here only changes this list; it never removes files.")
-            if model.settings.excludedFolders.isEmpty { Text("No folders excluded.").font(.system(size: 12)).foregroundStyle(Palette.muted) }
-            ForEach(model.settings.excludedFolders, id: \.self) { path in
-                HStack {
-                    Text(path).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button { model.removeFolder(path, exclusion: true) } label: { Image(systemName: "minus.circle") }
-                        .buttonStyle(IconButtonStyle(tint: Palette.peach)).accessibilityLabel("Remove exclusion \(path)").disabled(model.scanning)
+                SettingRow("Recovery") {
+                    Button("Reveal journal") { model.reveal(AppPaths.removalTransactions) }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                    Button("Open Trash") { model.openTrash() }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
                 }
             }
         }
-        Card {
-            HStack {
-                Text("Full Disk Access").font(.cardTitle)
-                Spacer()
-                Tag(text: model.fullDiskAccess == true ? "GRANTED" : (model.fullDiskAccess == false ? "NOT GRANTED" : "CHECKING"),
+    }
+
+    @ViewBuilder private var general: some View {
+        SettingsGroup("Reviewed changes", footnote: "Automatic selection covers only rebuildable caches, logs and temporary files. You always choose preferences, app data and items with warnings.") {
+            SettingRow("Cleaning, updates and app changes", detail: model.settings.allowReviewedChanges ? "You choose what to run." : "Viper asks for permission before making changes.", symbol: "checkmark.shield") {
+                if model.settings.allowReviewedChanges {
+                    Button("Turn off") { model.settings.allowReviewedChanges = false }
+                        .buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                } else {
+                    Button("Allow…") { model.withChangeConsent {} }
+                        .buttonStyle(ViperButtonStyle(.primary, compact: true))
+                }
+            }
+            SwitchRow("Select recommended items after a scan", isOn: $model.settings.preselectRebuildableItems)
+        }
+        SettingsGroup("Access") {
+            SettingRow("Full Disk Access",
+                       detail: model.fullDiskAccess == true
+                       ? "Granted. Viper can read protected folders such as Mail when you scan them."
+                       : "Some protected folders can’t be read. Scans still work; unreadable items are counted and skipped.") {
+                Tag(text: model.fullDiskAccess == true ? "Granted" : (model.fullDiskAccess == false ? "Not granted" : "Checking"),
                     color: model.fullDiskAccess == true ? Palette.mint : Palette.yellow)
+                Button("Open…") { model.openSettings("com.apple.preference.security?Privacy_AllFiles") }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true))
             }
-            Text(model.fullDiskAccess == true
-                 ? "Viper can read protected folders such as Mail and Messages when you scan them."
-                 : "Viper can’t read some protected folders (like Mail) right now. Scans and cleanup still work; unreadable items are counted and skipped. This check is best-effort.")
-                .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-            Button("Open Full Disk Access settings") { model.openSettings("com.apple.preference.security?Privacy_AllFiles") }
-                .buttonStyle(GlowButtonStyle(.secondary, compact: true))
         }
-        Card {
-            Text("App behaviour").font(.cardTitle)
-            Toggle("Show Viper in the menu bar", isOn: $model.settings.showMenuBar).toggleStyle(ViperCheckboxStyle())
-            Toggle("Quit when the last window closes", isOn: $model.settings.quitOnClose).toggleStyle(ViperCheckboxStyle())
-            InfoLine(text: "When close-to-quit is off, use the Dock or menu bar to reopen Viper. No scans or update checks run automatically.")
-            HStack {
-                Text("Reset appearance, folders, exclusions, safety mode, and update sources to defaults.").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                Spacer()
-                Button("Reset all settings…") { confirmingReset = true }.buttonStyle(GlowButtonStyle(.secondary, compact: true))
-                    .disabled(model.scanning || model.maintenanceBusy || model.installing || model.checkingUpdates)
+        SettingsGroup("App behavior", footnote: "No scans or update checks run automatically.") {
+            SwitchRow("Show Viper in the menu bar", isOn: $model.settings.showMenuBar)
+            SwitchRow("Quit when the last window closes", isOn: $model.settings.quitOnClose)
+            SettingRow("Reset all settings", detail: "Folders, exclusions, safety mode, and update sources return to their defaults.") {
+                Button("Reset…") { confirmingReset = true }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                    .disabled(model.operations.blocker(for: .resetSettings) != nil)
             }
         }
         .confirmationDialog("Reset all settings?", isPresented: $confirmingReset, titleVisibility: .visible) {
@@ -184,24 +95,158 @@ struct SettingsView: View {
         } message: {
             Text("Everything on this page returns to its default. File-changing actions switch back to read-only. Removal history is kept.")
         }
-        if let environment = model.installEnvironment, environment.npm.count > 1 {
-            Card {
-                Text("Command-line installs").font(.cardTitle)
-                HStack {
-                    Text("npm tools install into").font(.system(size: 12))
-                    Spacer()
-                    ViperSelect(title: "npm runtime", selection: Binding(get: { model.npmRuntime?.id ?? "" }, set: { model.npmRuntimeID = $0 }),
-                                options: environment.npm.map { ($0.location + ($0.isTerminalDefault == true ? "  ·  Terminal default" : ""), $0.id) }).frame(width: 340)
-                }.disabled(model.installing)
-                InfoLine(text: "Viper uses the npm that Terminal runs by default, so installed tools work where you use them. Change this only if you manage several Node.js versions.")
+    }
+
+    @ViewBuilder private var files: some View {
+        SettingsGroup("Scan folders", footnote: "Higher limits make search and filtering more useful but keep more file details in memory until the next scan.") {
+            ForEach(model.settings.scanFolders, id: \.self) { path in
+                let inUse = model.selectedFolder.path == path
+                SettingRow(URL(fileURLWithPath: path).lastPathComponent, detail: displayPath(URL(fileURLWithPath: path)), symbol: "folder") {
+                    if inUse {
+                        Tag(text: "In use", color: Palette.mint)
+                    } else {
+                        Button("Use") { model.selectFolder(URL(fileURLWithPath: path)) }
+                            .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.scanning)
+                    }
+                    Button { model.removeFolder(path, exclusion: false) } label: { Image(systemName: "minus") }
+                        .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Remove from saved folders").accessibilityLabel("Remove \(path) from saved folders").disabled(model.scanning)
+                }
+            }
+            SettingRow(model.settings.scanFolders.isEmpty ? "No saved folders" : "Saved scan folders", detail: "Each scan covers one folder and its contents.") {
+                Button { model.addFolder(exclusion: false) } label: { Label("Add folder", systemImage: "plus") }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.scanning)
+            }
+            SwitchRow("Include hidden files", isOn: $model.settings.includeHiddenFiles).disabled(model.scanning)
+            SettingRow("Largest files kept per scan") {
+                ViperSelect(title: "Largest files retained", selection: $model.settings.storageResultLimit,
+                            options: [("100", 100), ("500", 500), ("1,000", 1_000)]).frame(width: 110).disabled(model.scanning)
             }
         }
-        Card {
-            Text("Update sources").font(.cardTitle)
-            Toggle("Homebrew apps and tools", isOn: $model.settings.checkHomebrew).toggleStyle(ViperCheckboxStyle())
-            Toggle("Global npm tools", isOn: $model.settings.checkNpm).toggleStyle(ViperCheckboxStyle())
-            Toggle("App Store catalog", isOn: $model.settings.checkAppStore).toggleStyle(ViperCheckboxStyle())
-            InfoLine(text: "Check for updates contacts enabled sources. Homebrew refreshes its local package metadata; npm checks its configured registry; App Store app names are sent to Apple’s public catalog. No software is updated by checking.")
+        SettingsGroup("Excluded folders", footnote: "Scans skip these folders. Removing an entry only changes this list; it never removes files.") {
+            ForEach(model.settings.excludedFolders, id: \.self) { path in
+                SettingRow(URL(fileURLWithPath: path).lastPathComponent, detail: displayPath(URL(fileURLWithPath: path)), symbol: "eye.slash") {
+                    Button { model.removeFolder(path, exclusion: true) } label: { Image(systemName: "minus") }
+                        .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).accessibilityLabel("Remove exclusion \(path)").disabled(model.scanning)
+                }
+            }
+            SettingRow(model.settings.excludedFolders.isEmpty ? "No folders excluded" : "\(model.settings.excludedFolders.count) excluded") {
+                Button { model.addFolder(exclusion: true) } label: { Label("Add exclusion", systemImage: "plus") }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.scanning)
+            }
         }
+        SettingsGroup("Kept files", footnote: "Kept files stay on disk and aren’t offered for cleanup until you remove them here.") {
+            ForEach(model.settings.keptFiles, id: \.self) { path in
+                SettingRow(URL(fileURLWithPath: path).lastPathComponent, detail: displayPath(URL(fileURLWithPath: path)), symbol: "pin") {
+                    Button { model.releaseKeptFile(path) } label: { Image(systemName: "minus") }
+                        .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).accessibilityLabel("Stop keeping \(path)").disabled(model.storageCleanup.working)
+                }
+            }
+            SettingRow(model.settings.keptFiles.isEmpty ? "No files kept" : "\(model.settings.keptFiles.count) kept") {
+                Button("Clear all") { model.resetKeptFiles() }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                    .disabled(model.settings.keptFiles.isEmpty || model.storageCleanup.working)
+                    .accessibilityIdentifier("settings.clearKeptFiles")
+            }
+        }
+    }
+
+    @ViewBuilder private var updates: some View {
+        if let environment = model.installEnvironment, environment.npm.count > 1 {
+            SettingsGroup("Command-line installs", footnote: "Viper uses the npm that Terminal runs by default, so tools work where you use them. Change this only if you manage several Node.js versions.") {
+                SettingRow("npm tools install into") {
+                    ViperSelect(title: "npm runtime", selection: Binding(get: { model.npmRuntime?.id ?? "" }, set: { model.npmRuntimeID = $0 }),
+                                options: environment.npm.map { ($0.location + ($0.isTerminalDefault == true ? "  ·  Terminal default" : ""), $0.id) }).frame(width: 320)
+                }.disabled(model.installing)
+            }
+        }
+        SettingsGroup("Update sources", footnote: "Checking contacts only the sources turned on. Homebrew refreshes its package list, npm asks its registry, and App Store app names are sent to Apple’s public catalog. Nothing is updated by checking.") {
+            SwitchRow("Homebrew apps and tools", isOn: $model.settings.checkHomebrew)
+            SwitchRow("Global npm tools", isOn: $model.settings.checkNpm)
+            SwitchRow("App Store catalog notices", isOn: $model.settings.checkAppStore)
+            SwitchRow("App updater feeds", isOn: $model.settings.checkAppUpdaters)
+        }
+    }
+}
+
+/// A titled group of settings rows with optional fine print underneath, like System Settings.
+struct SettingsGroup<Content: View>: View {
+    let title: String
+    var footnote: String?
+    @ViewBuilder var content: Content
+
+    init(_ title: String, footnote: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.footnote = footnote
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(title)
+            ListCard { content }
+            if let footnote { Footnote(text: footnote) }
+        }
+    }
+}
+
+/// A settings row: label and optional detail on the left, controls on the right.
+struct SettingRow<Trailing: View>: View {
+    let title: String
+    var detail: String?
+    var symbol: String?
+    @ViewBuilder var trailing: Trailing
+
+    init(_ title: String, detail: String? = nil, symbol: String? = nil, @ViewBuilder trailing: () -> Trailing) {
+        self.title = title
+        self.detail = detail
+        self.symbol = symbol
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let symbol { RowGlyph(symbol: symbol, size: 28) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.rowTitle).lineLimit(1).truncationMode(.middle)
+                if let detail {
+                    Text(detail).font(.captionText).foregroundStyle(Palette.muted)
+                        .lineLimit(2).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .help(detail ?? title)
+            Spacer(minLength: 12)
+            HStack(spacing: 8) { trailing }
+        }
+        .frame(minHeight: 26)
+        .listRow()
+    }
+}
+
+/// A settings row whose whole control is an on/off switch.
+struct SwitchRow: View {
+    @Environment(\.flatLayout) private var flatLayout
+    let title: String
+    @Binding var isOn: Bool
+    init(_ title: String, isOn: Binding<Bool>) {
+        self.title = title
+        self._isOn = isOn
+    }
+    var body: some View {
+        HStack {
+            Text(title).font(.rowTitle)
+            Spacer()
+            if flatLayout {
+                // AppKit switches have no ImageRenderer representation.
+                Capsule().fill(isOn ? Palette.action : Palette.lineStrong)
+                    .frame(width: 36, height: 21)
+                    .overlay(alignment: isOn ? .trailing : .leading) {
+                        Circle().fill(.white).frame(width: 17, height: 17).padding(2)
+                    }
+            } else {
+                Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch)
+            }
+        }
+        .frame(minHeight: 26)
+        .listRow()
     }
 }

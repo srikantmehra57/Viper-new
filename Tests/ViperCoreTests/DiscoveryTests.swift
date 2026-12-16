@@ -5,9 +5,13 @@ import XCTest
 final class DiscoveryTests: XCTestCase {
     func testInstallerUsesReviewedNpmVersionAndRejectsInventoryErrors() throws {
         let runtime = PackageRuntime(manager: .npm, executable: URL(fileURLWithPath: "/usr/local/bin/npm"))
-        let request = try XCTUnwrap(PackageRequest(method: .npm, package: "@vendor/tool", runtime: runtime))
-        XCTAssertEqual(try PackageProvider.installArguments(request, reviewedVersion: "1.2.3"), ["install", "--global", "@vendor/tool@1.2.3"])
+        let registry = try XCTUnwrap(URL(string: "https://registry.npmjs.org/"))
+        let request = try XCTUnwrap(PackageRequest(method: .npm, package: "@vendor/tool", runtime: runtime, registryURL: registry))
+        XCTAssertEqual(try PackageProvider.installArguments(request, reviewedVersion: "1.2.3"),
+                       ["install", "--global", "@vendor/tool@1.2.3", "--registry=https://registry.npmjs.org/"])
         XCTAssertThrowsError(try PackageProvider.installArguments(request, reviewedVersion: "latest"))
+        let missingRegistry = try XCTUnwrap(PackageRequest(method: .npm, package: "@vendor/tool", runtime: runtime))
+        XCTAssertThrowsError(try PackageProvider.installArguments(missingRegistry, reviewedVersion: "1.2.3"))
         XCTAssertThrowsError(try PackageProvider.parseNpmList(Data(#"{"error":{"code":"EACCES"}}"#.utf8)))
         XCTAssertThrowsError(try PackageProvider.parseNpmList(Data(#"{"problems":["missing dependency"],"dependencies":{}}"#.utf8)))
     }

@@ -32,7 +32,53 @@ final class CommandLineInventoryTests: XCTestCase {
         XCTAssertEqual(packages[2].manualRemovalCommand, prefix.path + "/bin/brew uninstall --cask gcloud-cli")
     }
 
+    func testReadInventoryUsesInjectedRuntimesWithoutLiveTools() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("viper-cli-inventory-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin")
+        let rgBin = root.appendingPathComponent("opt/ripgrep/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: rgBin, withIntermediateDirectories: true)
+        try Data().write(to: rgBin.appendingPathComponent("rg"))
+
+        let brewURL = bin.appendingPathComponent("brew")
+        let brewScript = """
+        #!/bin/sh
+        if [ "$1" = "info" ] && [ "$2" = "--json=v2" ] && [ "$3" = "--installed" ]; then
+          printf '%s' '{"formulae":[{"name":"ripgrep","desc":"Search tool","installed":[{"version":"14.1.0","installed_on_request":true}]}],"casks":[]}'
+          exit 0
+        fi
+        exit 1
+        """
+        try Data(brewScript.utf8).write(to: brewURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brewURL.path)
+
+        let npmURL = bin.appendingPathComponent("npm")
+        let npmScript = """
+        #!/bin/sh
+        if [ "$1" = "ls" ] && [ "$2" = "--global" ]; then
+          printf '%s' '{"dependencies":{"@vendor/cli":{"version":"1.2.3","description":"CLI","bin":{"vcli":"bin/cli.js"}}}}'
+          exit 0
+        fi
+        exit 1
+        """
+        try Data(npmScript.utf8).write(to: npmURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: npmURL.path)
+
+        let brew = PackageRuntime(manager: .homebrew, executable: brewURL)
+        let npm = PackageRuntime(manager: .npm, executable: npmURL)
+        let result = try await CommandLineInventory.read(homebrew: [brew], npm: [npm])
+        XCTAssertTrue(result.checks.allSatisfy(\.succeeded), "\(result.checks)")
+        XCTAssertEqual(result.packages.count, 2)
+        XCTAssertEqual(Set(result.packages.map(\.name)), ["@vendor/cli", "ripgrep"])
+        XCTAssertEqual(result.packages.first(where: { $0.name == "@vendor/cli" })?.commands, ["vcli"])
+        XCTAssertEqual(result.packages.first(where: { $0.name == "ripgrep" })?.commands, ["rg"])
+    }
+
     func testLiveInventoryFindsGlobalNpmPackages() async throws {
+        guard ProcessInfo.processInfo.environment["VIPER_RUN_LIVE_PACKAGE_TESTS"] == "1" else {
+            throw XCTSkip("Set VIPER_RUN_LIVE_PACKAGE_TESTS=1 to run live package-manager inventory tests.")
+        }
         let npm = PackageRuntime.detect(.npm)
         try XCTSkipIf(npm.isEmpty, "npm is not installed")
         let result = try await CommandLineInventory.read(homebrew: [], npm: npm)

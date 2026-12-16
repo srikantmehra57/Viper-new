@@ -32,33 +32,58 @@ struct PrivacyCategory: Identifiable {
 struct PrivacyView: View {
     @EnvironmentObject private var model: AppModel
     @State private var search = ""
-    private func privacyTint(_ category: PrivacyCategory) -> Color {
-        let tints = [Palette.peach, Palette.lavender, Palette.blue, Palette.mint, Palette.yellow, Palette.teal]
-        return tints[(PrivacyCategory.all.firstIndex { $0.id == category.id } ?? 0) % tints.count]
+
+    private var shown: [PrivacyCategory] {
+        PrivacyCategory.all.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
     }
+
     var body: some View {
-        PageHeading("Privacy", subtitle: "macOS grants access in System Settings — Viper opens the right page, or resets an app’s choices.")
-        InfoLine(text: "If a shortcut opens the general page, choose the category in Privacy & Security. Names and available categories vary by macOS version.")
+        PageHeading("App permissions", subtitle: "Open a permission in System Settings or clear an app’s previous decisions.")
         PermissionResetCard()
-        SearchField(placeholder: "Find a permission", text: $search)
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
-            ForEach(PrivacyCategory.all.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { category in
-                Card {
-                    HStack {
-                        Image(systemName: category.icon).font(.system(size: 18)).frame(width: 44, height: 44).glowTile(privacyTint(category), radius: 12, glow: false)
-                        Spacer()
-                        Tag(text: "SYSTEM SETTINGS")
-                    }
-                    Text(category.name).font(.system(size: 15, weight: .semibold)).frame(minHeight: 36, alignment: .topLeading)
-                    Text(category.detail).font(.system(size: 12)).foregroundStyle(Palette.muted).frame(minHeight: 32, alignment: .topLeading)
-                    Button { model.openSettings(category.destination) } label: { Label("Open settings", systemImage: "arrow.up.right") }
-                        .buttonStyle(GlowButtonStyle(.secondary))
+        VStack(alignment: .leading, spacing: PageMetrics.sectionHeaderSpacing) {
+            SectionHeader("Permissions in System Settings", detail: "\(PrivacyCategory.all.count)") {
+                SearchField(placeholder: "Find a permission", text: $search).frame(width: 220)
+            }
+            if shown.isEmpty {
+                EmptyPanel(icon: "magnifyingglass", title: "No matching permission", detail: "Try a different name, or clear your search to see all shortcuts.")
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    ForEach(shown) { category in PrivacyTile(category: category) }
                 }
             }
+            Footnote(text: "If a shortcut opens the general page, choose the category in Privacy & Security. Names and categories vary by macOS version.")
         }
-        if !search.isEmpty && !PrivacyCategory.all.contains(where: { $0.name.localizedCaseInsensitiveContains(search) }) {
-            EmptyPanel(icon: "magnifyingglass", title: "No matching permission.", detail: "Try a different name, or clear your search to see all shortcuts.")
+    }
+}
+
+/// One permission shortcut: glyph, name, a line of context, and an arrow that lights on hover.
+private struct PrivacyTile: View {
+    @EnvironmentObject private var model: AppModel
+    let category: PrivacyCategory
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button { model.openSettings(category.destination) } label: {
+            HStack(spacing: 12) {
+                RowGlyph(symbol: category.icon, size: 36, tint: hovering ? Palette.blue : nil)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(category.name).font(.rowTitle).lineLimit(2)
+                    Text(category.detail).font(.captionText).foregroundStyle(Palette.muted).lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hovering ? Palette.ink : Palette.faint)
+            }
+            .padding(.horizontal, 16).frame(minHeight: 86)
+            .background(TileSurface(highlighted: hovering, radius: PageMetrics.cardRadius))
+            .contentShape(RoundedRectangle(cornerRadius: PageMetrics.cardRadius, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .modifier(FocusHalo(kind: .rounded(PageMetrics.cardRadius)))
+        .accessibilityLabel("Open \(category.name) settings")
     }
 }
 
@@ -71,37 +96,49 @@ private struct PermissionResetCard: View {
             && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }
     }
     var body: some View {
-        Card {
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Reset an app’s permissions").font(.cardTitle)
-                    Text("Removes every privacy decision for the app — camera, microphone, files, screen recording, and more. macOS asks again the next time the app needs access.")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
+        VStack(alignment: .leading, spacing: PageMetrics.sectionHeaderSpacing) {
+            SectionHeader("Reset an app’s permissions") {
+                SearchField(placeholder: "Find an app", text: $search).frame(width: 220)
             }
-            SearchField(placeholder: "Find an app", text: $search)
+            if model.resettingPermissions {
+                HStack(spacing: 10) {
+                    ScanPulse()
+                    Text("Resetting permissions… Wait for the result before making another change.").font(.copy).foregroundStyle(Palette.muted)
+                }
+                .padding(.horizontal, 4)
+                .accessibilityIdentifier("privacy.resetting")
+            }
             if model.inventoryLoading {
-                HStack(spacing: 10) { ScanPulse(color: Palette.peach); Text("Reading application folders…").font(.system(size: 12)) }
+                HStack(spacing: 10) {
+                    ScanPulse()
+                    Text("Reading application folders…").font(.copy).foregroundStyle(Palette.muted)
+                }
+                .padding(.horizontal, 4).padding(.vertical, 6)
+            } else if apps.isEmpty {
+                EmptyPanel(icon: "app.dashed", title: search.isEmpty ? "No eligible apps" : "No matching apps",
+                           detail: model.inventoryMessage ?? "Only third-party apps with a bundle identifier can be reset.")
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(apps) { app in
-                            ResetRow {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().frame(width: 28, height: 28)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(app.name).font(.system(size: 12, weight: .semibold))
-                                    Text(app.bundleIdentifier ?? "").font(.system(size: 10)).foregroundStyle(Palette.muted)
+                ListCard {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(apps) { app in
+                                ResetRow {
+                                    AppIconView(path: app.url.path, size: 28)
+                                    RowText(title: app.name, subtitle: app.bundleIdentifier)
+                                    Spacer()
+                                    Button("Reset…") { pending = app }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                                        .accessibilityLabel("Reset permissions for \(app.name)")
+                                        .disabled(model.operations.blocker(for: .permissionReset) != nil)
                                 }
-                                Spacer()
-                                Button("Reset…") { pending = app }.buttonStyle(GlowButtonStyle(.secondary, compact: true))
                             }
                         }
                     }
-                }.frame(maxHeight: 260)
+                    .frame(maxHeight: 280)
+                }
             }
+            Footnote(text: "Resetting clears every privacy decision for the app — camera, microphone, files, screen recording, and more. macOS asks again the next time the app needs access.")
         }
-        .task { if model.inventory == nil { model.loadApplications() } }
+        .task { if model.inventory == nil { model.loadApplications(includeCommandLineTools: false) } }
         .confirmationDialog("Reset \(pending?.name ?? "")’s permissions?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
             Button("Reset permissions", role: .destructive) { if let app = pending { model.resetPermissions(for: app) }; pending = nil }
             Button("Cancel", role: .cancel) { pending = nil }
@@ -116,8 +153,7 @@ private struct ResetRow<Content: View>: View {
     @State private var hovering = false
     var body: some View {
         HStack(spacing: 12) { content }
-            .padding(.vertical, 7).padding(.horizontal, 10)
-            .rowHighlight(hovering: hovering)
+            .listRow(hovering: hovering, inset: 56)
             .onHover { hovering = $0 }
     }
 }

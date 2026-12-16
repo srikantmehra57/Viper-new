@@ -23,15 +23,16 @@ extension AppModel {
     /// A refresh tick reuses the previous sample so CPU% stays a true average between ticks; it keeps
     /// the current selection, outcomes, and message instead of resetting them.
     func scanMemory(refreshing: Bool = false) {
-        guard !memory.loading, !memory.working, memoryScanTask == nil else { return }
+        guard !memory.loading, !memory.working, memoryScanTask == nil,
+              operations.blocker(for: .memoryScan) == nil, startOperation(.memoryScan) else { return }
         if !refreshing {
             memory = MemoryState(loading: true)
             memory.progress = "Reading running processes…"
         }
         let running = NSWorkspace.shared.runningApplications
-        let windows = Self.windowCounts()
         var apps: [Int32: RunningAppInfo] = [:]
         var appUsage: [String: AppUsage] = [:]
+        var usageURLs: [String: URL] = [:]
         for app in running {
             guard app.processIdentifier > 0 else { continue }
             let policy: RunningAppInfo.Policy
@@ -43,30 +44,45 @@ extension AppModel {
             apps[app.processIdentifier] = RunningAppInfo(
                 bundleID: app.bundleIdentifier, name: app.localizedName ?? "App",
                 bundlePath: app.bundleURL?.path, isActive: app.isActive, isHidden: app.isHidden,
-                policy: policy, windows: windows[app.processIdentifier] ?? 0)
+                policy: policy, windows: 0)
             if let id = app.bundleIdentifier, let url = app.bundleURL {
-                let spotlight = SpotlightUsage.read(url)
-                var merged = usageHistory.usage(of: id)
-                merged.spotlightUseCount = spotlight.useCount
-                merged.spotlightLastUsed = spotlight.lastUsed
-                appUsage[id] = merged
+                appUsage[id] = usageHistory.usage(of: id)
+                usageURLs[id] = url
             }
-        }
-        var ancestors: Set<Int32> = []
-        var ancestor = getppid()
-        while ancestor > 1, ancestors.insert(ancestor).inserted {
-            var info = proc_bsdinfo()
-            guard proc_pidinfo(ancestor, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { break }
-            ancestor = Int32(bitPattern: info.pbi_ppid)
         }
         let ownPID = getpid()
         let ownBundleID = Bundle.main.bundleIdentifier
-        let stopped = MemoryJournal.load(from: AppPaths.memoryJournal)
+        let journalURL = AppPaths.memoryJournal
         let signatures = signatureCache
         let prior = lastMemorySample
         let scan = Task {
+            defer {
+                memory.loading = false
+                memoryScanTask = nil
+                endOperation(.memoryScan)
+            }
             do {
-                let sampled = Task.detached(priority: .utility) { () throws -> (MemoryReport, [ProcessSample], MemoryAdvisor.Input) in
+                let sampled = Task.detached(priority: .utility) { () throws -> (MemoryReport, [ProcessSample], MemoryAdvisor.Input, Date) in
+                    try Task.checkCancellation()
+                    let windows = Self.windowCounts()
+                    var sampledApps = apps
+                    for pid in sampledApps.keys { sampledApps[pid]?.windows = windows[pid] ?? 0 }
+                    var sampledUsage = appUsage
+                    for (id, url) in usageURLs {
+                        try Task.checkCancellation()
+                        let spotlight = SpotlightUsage.read(url)
+                        sampledUsage[id]?.spotlightUseCount = spotlight.useCount
+                        sampledUsage[id]?.spotlightLastUsed = spotlight.lastUsed
+                    }
+                    let stopped = MemoryJournal.load(from: journalURL)
+                    var ancestors: Set<Int32> = []
+                    var ancestor = getppid()
+                    while ancestor > 1, ancestors.insert(ancestor).inserted {
+                        var info = proc_bsdinfo()
+                        guard proc_pidinfo(ancestor, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { break }
+                        ancestor = Int32(bitPattern: info.pbi_ppid)
+                    }
+                    let taken: Date
                     let first: [ProcessSample]
                     let second: (processes: [ProcessSample], skippedOtherUsers: Int)
                     let interval: TimeInterval
@@ -74,33 +90,39 @@ extension AppModel {
                         // One fresh sample measured against the last tick's — CPU% averages the whole gap.
                         first = prior.processes
                         second = ProcessInventory.sample()
-                        interval = Date().timeIntervalSince(prior.taken)
+                        taken = Date()
+                        interval = taken.timeIntervalSince(prior.taken)
                     } else {
                         let opening = ProcessInventory.sample()
+                        let openedAt = Date()
                         try await Task.sleep(nanoseconds: 2_000_000_000)
                         try Task.checkCancellation()
                         first = opening.processes
                         second = ProcessInventory.sample()
-                        interval = 2
+                        taken = Date()
+                        interval = taken.timeIntervalSince(openedAt)
                     }
                     var input = MemoryAdvisor.Input(first: first, second: second.processes, interval: interval,
-                                                    apps: apps, usage: appUsage, launchdJobs: [:],
+                                                    apps: sampledApps, usage: sampledUsage, launchdJobs: [:],
                                                     isAppleSigned: { signatures.check($0) }, recentlyStopped: stopped,
                                                     ownPID: ownPID, ownBundleID: ownBundleID, ancestorPIDs: ancestors,
                                                     otherUserProcesses: second.skippedOtherUsers)
                     // launchd jobs are only read for groups big enough to matter.
                     input.launchdJobs = await Self.launchdJobs(for: MemoryAdvisor.advise(input).allMemberPIDs)
+                    try Task.checkCancellation()
                     var report = MemoryAdvisor.advise(input)
-                    report.status = SystemMemory.read()
-                    return (report, second.processes, input)
+                    report.status = SystemMemory.readIfAvailable()
+                    return (report, second.processes, input, taken)
                 }
-                let (report, processes, input) = try await withTaskCancellationHandler { try await sampled.value } onCancel: { sampled.cancel() }
+                let (report, processes, input, taken) = try await withTaskCancellationHandler { try await sampled.value } onCancel: { sampled.cancel() }
+                try Task.checkCancellation()
+                guard !memory.working else { return }
                 memoryInput = input
-                lastMemorySample = (Date(), processes)
+                lastMemorySample = (taken, processes)
                 memory.report = report
                 if refreshing {
                     // Keep the user's picks; drop ids that left the report since the last tick.
-                    memory.selection.formIntersection(report.candidates.map(\.id) + report.kept.map(\.pid))
+                    memory.selection.formIntersection(report.candidates.map(\.id))
                 } else {
                     memory.selection = report.defaultSelection
                     memory.message = "Scan finished. Nothing was stopped."
@@ -110,8 +132,6 @@ extension AppModel {
             } catch {
                 if !refreshing { memory.message = "The scan couldn’t finish. Nothing was stopped." }
             }
-            memory.loading = false
-            memoryScanTask = nil
         }
         memoryScanTask = scan
     }
@@ -158,17 +178,18 @@ extension AppModel {
     /// Quits the reviewed selection one at a time. Apps get a normal Quit, processes get SIGTERM.
     func stopSelectedMemory() {
         guard settings.allowReviewedChanges else {
-            notice = "Viper is in read-only safety mode. Enable reviewed changes in Settings before quitting apps and processes."
+            notice = "Viper is only looking right now (read-only). Turn on “Allow cleaning and updates” in Settings before quitting apps and processes."
             return
         }
         guard !refuseUntilJournalReviewed() else { return }
-        guard !packageOperationBusy else {
-            notice = "Wait for the current install, update check, catalog check, or removal to finish first."
+        if let blocker = operations.blocker(for: .freeMemory) {
+            notice = "Wait for \(blocker.activityName) to finish first."
             return
         }
         let selected = memory.selectedCandidates
         guard !selected.isEmpty else { return }
-        freeingMemory = true
+        cancelMemoryScan()
+        startOperation(.freeMemory)
         memory.working = true
         memory.outcomes = []
         Task { await stop(candidate: selected, force: false) }
@@ -177,16 +198,17 @@ extension AppModel {
     /// Force quit is offered only for candidates that refused a graceful stop.
     func forceQuitMemory(_ outcome: MemoryStopOutcome) {
         guard settings.allowReviewedChanges else {
-            notice = "Viper is in read-only safety mode. Enable reviewed changes in Settings before force quitting."
+            notice = "Viper is only looking right now (read-only). Turn on “Allow cleaning and updates” in Settings before force quitting."
             return
         }
         guard !refuseUntilJournalReviewed() else { return }
-        guard !maintenanceBusy, !installing else {
+        guard operations.blocker(for: .forceQuit) == nil else {
             notice = "Wait for the current change to finish before force quitting."
             return
         }
         guard case .stillRunning = outcome.result else { return }
-        freeingMemory = true
+        cancelMemoryScan()
+        startOperation(.forceQuit)
         memory.working = true
         Task {
             memory.outcomes.removeAll { $0.id == outcome.id }
@@ -202,14 +224,13 @@ extension AppModel {
             memory.outcomes.append(outcome)
             journalMemory(outcome, forced: force)
         }
-        memory.report?.status = SystemMemory.read()
+        memory.report?.status = SystemMemory.readIfAvailable()
         let stopped = Set(memory.outcomes.filter { $0.result.succeeded }.map { $0.candidate.id })
         memory.report?.candidates.removeAll { stopped.contains($0.id) }
         memory.selection.subtract(stopped)
         memory.working = false
         memory.progress = ""
-        freeingMemory = false
-        settleMaintenance()
+        endOperation(force ? .forceQuit : .freeMemory)
     }
 
     /// Rechecked right before any signal: reviewed changes on, journals reviewed, not frontmost now, still not protected.
@@ -240,6 +261,7 @@ extension AppModel {
                                            bundleID: bundleID, footprint: outcome.candidate.footprint,
                                            outcome: text, forced: forced),
                                      to: AppPaths.memoryJournal)
+            activityRevision += 1
         } catch let error as JournalStore.Unreadable {
             settings.preservedJournals.insert(error.preservedAt.path)
             notice = error.localizedDescription
@@ -267,6 +289,7 @@ extension AppModel {
 
     /// launchctl list labels per pid; keepalive is only read for the pids that matter.
     nonisolated static func launchdJobs(for pids: Set<Int32>) async -> [Int32: LaunchdJob] {
+        guard !pids.isEmpty, !Task.isCancelled else { return [:] }
         let launchctl = URL(fileURLWithPath: "/bin/launchctl")
         guard let output = try? await CommandRunner.run(launchctl, arguments: ["list"], timeout: 20),
               output.status == 0 else { return [:] }
@@ -279,6 +302,7 @@ extension AppModel {
             jobs[pid] = LaunchdJob(label: label, keepAlive: false)
         }
         for (pid, job) in jobs {
+            guard !Task.isCancelled else { break }
             let printed = try? await CommandRunner.run(launchctl, arguments: ["print", "gui/\(getuid())/\(job.label)"], timeout: 10)
             let text = printed.map { String(decoding: $0.data, as: UTF8.self) } ?? ""
             if text.split(separator: "\n").contains(where: { $0.contains("properties") && $0.contains("keepalive") }) {

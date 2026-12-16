@@ -19,6 +19,9 @@ public enum ExternalLink {
         }
     }
 
+    /// System Settings → General → Login Items. Viper opens this instead of enabling or disabling items itself.
+    public static let loginItemsSettings = "com.apple.LoginItems-Settings.extension"
+
     /// Privacy & Security destinations compiled into the app. The suffix is not a general URL.
     public static func systemSettings(_ suffix: String) -> URL? {
         guard suffix.range(of: #"^com\.apple\.[A-Za-z0-9.-]+(\?Privacy_[A-Za-z0-9]+)?$"#, options: .regularExpression) != nil else { return nil }

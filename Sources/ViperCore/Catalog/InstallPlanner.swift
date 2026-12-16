@@ -156,9 +156,13 @@ public enum InstallPlanner {
             switch status {
             case .available:
                 let runtime = entry.install.method == .npm ? (npmRuntime ?? environment.npm.first) : environment.preferredHomebrew
+                let registry = entry.install.method == .npm ? data?.registryURL.flatMap { PackageRegistry.validated($0) } : nil
                 if data == nil {
                     decision = .blocked("Viper couldn’t verify this package with \(entry.install.method.sourceLabel) just now. Check your connection and try again.")
-                } else if let runtime, let package = entry.install.package, let request = PackageRequest(method: entry.install.method, package: package, runtime: runtime) {
+                } else if entry.install.method == .npm && registry == nil {
+                    decision = .blocked("Viper couldn’t verify a secure npm registry for this package. Check your npm configuration and review again.")
+                } else if let runtime, let package = entry.install.package,
+                          let request = PackageRequest(method: entry.install.method, package: package, runtime: runtime, registryURL: registry) {
                     decision = .install(request)
                 } else {
                     decision = .blocked("This package mapping couldn’t be validated.")

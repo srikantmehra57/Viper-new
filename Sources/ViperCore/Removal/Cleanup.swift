@@ -8,15 +8,17 @@ public struct CleanupReport: Sendable {
     public let locations: [String]
     public let unavailable: [String]
     public let completedAt: Date
+    public let inventoryIncomplete: Bool
 
     public var totalBytes: Int64 { items.reduce(0) { $0 + ($1.size ?? 0) } }
 
-    public init(items: [RemovalItem], kept: [KeptItem], locations: [String], unavailable: [String], completedAt: Date) {
+    public init(items: [RemovalItem], kept: [KeptItem], locations: [String], unavailable: [String], completedAt: Date, inventoryIncomplete: Bool = false) {
         self.items = items
         self.kept = kept
         self.locations = locations
         self.unavailable = unavailable
         self.completedAt = completedAt
+        self.inventoryIncomplete = inventoryIncomplete
     }
 }
 
@@ -45,6 +47,11 @@ public enum CleanupExecutor {
             }
             var reason = UninstallExecutor.identityChanged(item)
             if reason == nil { reason = await isAllowed(item) }
+            if reason == nil, !(await mayContinue()) {
+                reason = "Reviewed changes were turned off, so Viper left this item alone."
+            }
+            // Ownership checks can suspend or walk the app inventory. Recheck after that work.
+            if reason == nil { reason = UninstallExecutor.identityChanged(item) }
             let outcome = reason.map { RemovalOutcome(item: item, result: .skipped($0)) }
                 ?? RemovalOutcome(item: item, result: UninstallExecutor.move(item, trash: trash))
             outcomes.append(outcome)
@@ -83,12 +90,15 @@ public enum LeftoverScanner {
 
     /// - Parameter isKnownApp: asks Launch Services whether an app with this identifier exists anywhere, including other volumes.
     public static func scan(library: URL, installedIdentifiers: Set<String>, installedApplicationGroups: Set<String> = [], inventoryIncomplete: Bool = false,
-                            isKnownApp: (String) -> Bool = { _ in false }, now: Date = Date()) throws -> CleanupReport {
+                            unavailableApplicationFolders: [String] = [],
+                            isKnownApp: (String) -> Bool = { _ in false }, now: Date = Date(),
+                            signatureLimit: Int = RemovalSignature.defaultLimit) throws -> CleanupReport {
         let manager = FileManager.default
         var items: [RemovalItem] = []
         var kept: [KeptItem] = []
         var locations: [String] = []
-        var unavailable: [String] = []
+        var unavailable = unavailableApplicationFolders
+        let inventoryIncomplete = inventoryIncomplete || !unavailableApplicationFolders.isEmpty
         for scope in scopes {
             try Task.checkCancellation()
             let location = library.appendingPathComponent(scope.folder)
@@ -104,6 +114,10 @@ public enum LeftoverScanner {
                 guard scope.suffix.isEmpty || name.hasSuffix(scope.suffix) else { continue }
                 let (base, grouped) = UninstallPlanner.identifierBase(name)
                 guard isCandidate(base, installedIdentifiers: installedIdentifiers) else { continue }
+                guard !inventoryIncomplete else {
+                    kept.append(.init(url: entry, reason: "App ownership could not be fully checked. This item was kept; restore access to the application folders and scan again."))
+                    continue
+                }
                 // Group containers are owned by an exact signed entitlement, not by a broad vendor-name guess.
                 if grouped, installedApplicationGroups.contains(name.lowercased()) {
                     kept.append(.init(url: entry, reason: "An installed app’s signed application-group entitlement uses this exact shared container."))
@@ -117,18 +131,20 @@ public enum LeftoverScanner {
                 if let modified = try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
                     evidence += " Last changed \(RelativeDateTimeFormatter().localizedString(for: modified, relativeTo: now))."
                 }
-                if inventoryIncomplete { evidence += " Some application folders couldn’t be read." }
                 let warning: String? = switch scope.kind {
                 case .launchItems: "A background item. If it’s still running, it stops after you log out or restart."
                 case .appData: "May contain data you created in that app."
                 default: nil
                 }
-                if let item = try UninstallPlanner.makeItem(entry, kind: scope.kind, confidence: scope.recreatable && !grouped ? .exact : .likely, reason: evidence, warning: warning) {
-                    items.append(item)
+                switch try buildCleanupItem(entry, kind: scope.kind, confidence: scope.recreatable && !grouped ? .exact : .likely, reason: evidence, warning: warning, signatureLimit: signatureLimit) {
+                case .item(let item): items.append(item)
+                case .tooLargeToVerify(let keptItem): kept.append(keptItem)
+                case .skipped: break
                 }
             }
         }
-        return .init(items: items.sorted { ($0.size ?? 0) > ($1.size ?? 0) }, kept: kept, locations: locations, unavailable: unavailable, completedAt: now)
+        return .init(items: items.sorted { ($0.size ?? 0) > ($1.size ?? 0) }, kept: kept, locations: locations, unavailable: unavailable,
+                     completedAt: now, inventoryIncomplete: inventoryIncomplete)
     }
 
     /// Only reverse-DNS identifiers from third parties. A missing match is evidence, not proof.
@@ -155,6 +171,23 @@ public enum LeftoverScanner {
         let parents = Set(scopes.map { library.appendingPathComponent($0.folder).resolvingSymlinksInPath().standardizedFileURL.path })
         return parents.contains(item.parentPath)
     }
+
+    /// A failed or partial inventory is not evidence that an owner is absent.
+    public static func revalidationBlocker(_ item: RemovalItem, library: URL, inventory: AppInventoryResult?,
+                                            runningIdentifiers: Set<String> = [], isKnownApp: (String) -> Bool) -> String? {
+        guard isAllowed(item, library: library) else { return "This location isn’t one Viper cleans." }
+        guard let inventory, inventory.unavailableFolders.isEmpty else {
+            return "App ownership could not be fully checked, so this item was kept. Restore access to the application folders and scan again."
+        }
+        let installed = Set(inventory.applications.compactMap(\.bundleIdentifier)).union(runningIdentifiers)
+        let groups = Set(inventory.applications.flatMap(\.applicationGroups).map { $0.lowercased() })
+        let (base, grouped) = UninstallPlanner.identifierBase(item.url.lastPathComponent)
+        guard isCandidate(base, installedIdentifiers: installed), !prefixes(of: base).contains(where: isKnownApp),
+              !(grouped && groups.contains(item.url.lastPathComponent.lowercased())) else {
+            return "An app that uses this is installed now, so it was kept."
+        }
+        return nil
+    }
 }
 
 // MARK: - Junk
@@ -168,15 +201,18 @@ public enum JunkScanner {
         public let runningNames: Set<String>
         public let displayNames: [String: String]
         public let now: Date
+        public let signatureLimit: Int
 
         public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-                    runningIdentifiers: Set<String>, runningNames: Set<String>, displayNames: [String: String] = [:], now: Date = Date()) {
+                    runningIdentifiers: Set<String>, runningNames: Set<String>, displayNames: [String: String] = [:], now: Date = Date(),
+                    signatureLimit: Int = RemovalSignature.defaultLimit) {
             self.home = home
             self.temporaryDirectory = temporaryDirectory
             self.runningIdentifiers = runningIdentifiers
             self.runningNames = Set(runningNames.map { $0.lowercased() })
             self.displayNames = displayNames
             self.now = now
+            self.signatureLimit = signatureLimit
         }
     }
 
@@ -184,7 +220,7 @@ public enum JunkScanner {
     /// macOS-owned caches without an com.apple prefix, and Viper's own.
     static let skippedCacheNames: Set<String> = ["CloudKit", "FamilyCircle", "familycircled", "Viper", "GeoServices", "PassKit", "Animoji", "GameKit", "Maps", "SiriTTS", "icloudmailagent", "storedownloadd"]
     /// Large downloads that live in Caches but take a long time to fetch again.
-    static let slowToRebuild: Set<String> = ["ms-playwright", "JetBrains", "pypoetry", "huggingface", "Google/AndroidStudio"]
+    static let slowToRebuild: Set<String> = ["ms-playwright", "JetBrains", "pypoetry", "huggingface"]
 
     public static func scan(_ environment: Environment) throws -> CleanupReport {
         var items: [RemovalItem] = []
@@ -209,8 +245,13 @@ public enum JunkScanner {
 
         func add(_ url: URL, _ kind: RemovalKind, selected: Bool, reason: String, warning: String? = nil) throws {
             let confidence = Self.rebuildConfidence(url: url, rebuildable: selected, temporaryDirectory: environment.temporaryDirectory)
-            if let item = try UninstallPlanner.makeItem(url, kind: kind, confidence: confidence, reason: reason, warning: warning), (item.size ?? 1) > 0 {
-                items.append(item)
+            switch try buildCleanupItem(url, kind: kind, confidence: confidence, reason: reason, warning: warning, signatureLimit: environment.signatureLimit) {
+            case .item(let item):
+                if (item.size ?? 1) > 0 { items.append(item) }
+            case .tooLargeToVerify(let keptItem):
+                kept.append(keptItem)
+            case .skipped:
+                break
             }
         }
 
@@ -218,6 +259,19 @@ public enum JunkScanner {
             try Task.checkCancellation()
             let name = entry.lastPathComponent
             guard !name.hasPrefix("com.apple."), !skippedCacheNames.contains(name) else { continue }
+            if name == "Google" {
+                for googleEntry in entries(entry) ?? [] {
+                    try Task.checkCancellation()
+                    let childName = googleEntry.lastPathComponent
+                    guard childName.hasPrefix("AndroidStudio") else { continue }
+                    if let owner = runningOwner(childName) {
+                        kept.append(.init(url: googleEntry, reason: "\(owner) is open and uses this cache. Quit it, then scan again."))
+                        continue
+                    }
+                    try add(googleEntry, .caches, selected: false, reason: "Downloaded tools or data. They’re downloaded again when needed, which can take a long time.")
+                }
+                continue
+            }
             if let owner = runningOwner(name) {
                 kept.append(.init(url: entry, reason: "\(owner) is open and uses this cache. Quit it, then scan again."))
                 continue
@@ -230,7 +284,9 @@ public enum JunkScanner {
         }
         for entry in entries(library.appendingPathComponent("Logs")) ?? [] {
             try Task.checkCancellation()
-            if let owner = runningOwner(entry.lastPathComponent) {
+            let name = entry.lastPathComponent
+            guard !name.hasPrefix("com.apple."), name != "Viper" else { continue }
+            if let owner = runningOwner(name) {
                 kept.append(.init(url: entry, reason: "\(owner) is open and may be writing to these logs."))
                 continue
             }
@@ -247,6 +303,8 @@ public enum JunkScanner {
         }
 
         let xcodeRunning = environment.runningIdentifiers.contains("com.apple.dt.Xcode")
+        let simulatorRunning = environment.runningIdentifiers.contains("com.apple.iphonesimulator")
+        let activeDevTool = xcodeRunning ? "Xcode" : (simulatorRunning ? "Simulator" : nil)
         let developer = library.appendingPathComponent("Developer")
         for entry in entries(developer.appendingPathComponent("Xcode/DerivedData")) ?? [] {
             try Task.checkCancellation()
@@ -255,11 +313,21 @@ public enum JunkScanner {
         }
         for folder in ["Xcode/iOS DeviceSupport", "Xcode/watchOS DeviceSupport", "Xcode/macOS DeviceSupport"] {
             for entry in entries(developer.appendingPathComponent(folder)) ?? [] {
+                try Task.checkCancellation()
+                if let activeDevTool {
+                    kept.append(.init(url: entry, reason: "\(activeDevTool) is open. Quit it to clean device debugging symbols."))
+                    continue
+                }
                 try add(entry, .developer, selected: false, reason: "Device debugging symbols. Xcode copies them again when you connect that device, which can take a while.")
             }
         }
         for entry in entries(developer.appendingPathComponent("CoreSimulator/Caches")) ?? [] {
-            try add(entry, .developer, selected: !xcodeRunning, reason: "Simulator caches. They’re rebuilt when a simulator starts.")
+            try Task.checkCancellation()
+            if let activeDevTool {
+                kept.append(.init(url: entry, reason: "\(activeDevTool) is open. Quit it to clean simulator caches."))
+                continue
+            }
+            try add(entry, .developer, selected: true, reason: "Simulator caches. They’re rebuilt when a simulator starts.")
         }
         let npmCache = environment.home.appendingPathComponent(".npm/_cacache")
         if FileIdentity.read(npmCache) != nil {
@@ -273,31 +341,36 @@ public enum JunkScanner {
     /// A bundle-id piece such as `codex` in `com.openai.codex` matches `Codex` even if the app is named ChatGPT.
     public static func runningOwner(name: String, identifiers: Set<String>, names: Set<String>, displayNames: [String: String]) -> String? {
         let base = UninstallPlanner.identifierBase(name).base
-        if let id = identifiers.first(where: { UninstallPlanner.belongs(base, to: $0) }) {
+        if let id = identifiers.sorted().first(where: { UninstallPlanner.belongs(base, to: $0) }) {
             return displayNames[id] ?? id
         }
-        let lower = name.lowercased()
         for id in identifiers.sorted() {
             let parts = id.lowercased().split(separator: ".").map(String.init).filter { $0.count >= 5 }
-            if parts.contains(where: { matchesToken(lower, token: $0) }) {
+            if parts.contains(where: { matchesToken(name, token: $0) }) {
                 return displayNames[id] ?? id
             }
         }
-        if let running = names.first(where: { running in
+        for running in names.sorted() {
             let token = running.lowercased()
-            return token == lower || (token.split(separator: " ").first.map { $0.count >= 4 && lower.hasPrefix($0) } ?? false)
-        }) {
-            return displayNames[running] ?? displayNames[running.lowercased()] ?? running
+            let firstWord = token.split(separator: " ").first.map(String.init)
+            let compact = token.replacingOccurrences(of: " ", with: "")
+            let matched = matchesToken(name, token: token)
+                || (compact.count >= 5 && matchesToken(name, token: compact))
+                || (firstWord.map { $0.count >= 4 && matchesToken(name, token: $0) } ?? false)
+            if matched {
+                return displayNames[running] ?? displayNames[token] ?? running
+            }
         }
         return nil
     }
 
-    /// `codex` matches `Codex`, and `openai` matches `openai-cache`. It does not match `codex` inside `mycodextra`.
+    /// `codex` matches `Codex`, `openai` matches `openai-cache`, and `brave` matches `BraveSoftware`.
+    /// It does not match `codex` inside `mycodextra` or `mail` inside `mailchimp`.
     private static func matchesToken(_ name: String, token: String) -> Bool {
-        if name == token { return true }
-        guard name.hasPrefix(token) else { return false }
-        let next = name[name.index(name.startIndex, offsetBy: token.count)]
-        return !next.isLetter
+        guard !token.isEmpty, let range = name.range(of: token, options: [.anchored, .caseInsensitive]) else { return false }
+        if range.upperBound == name.endIndex { return true }
+        let next = name[range.upperBound]
+        return !next.isLetter || next.isUppercase
     }
 
     /// Exact only for a bundle-identifier cache or a location Viper knows is rebuilt. A vendor folder name stays likely.
@@ -321,7 +394,8 @@ public enum JunkScanner {
 
     public static func allowedParents(home: URL, temporaryDirectory: URL) -> Set<String> {
         let library = home.appendingPathComponent("Library")
-        let folders = [library.appendingPathComponent("Caches"), library.appendingPathComponent("Logs"), temporaryDirectory,
+        let folders = [library.appendingPathComponent("Caches"), library.appendingPathComponent("Caches/Google"),
+                       library.appendingPathComponent("Logs"), temporaryDirectory,
                        library.appendingPathComponent("Developer/Xcode/DerivedData"), library.appendingPathComponent("Developer/Xcode/iOS DeviceSupport"),
                        library.appendingPathComponent("Developer/Xcode/watchOS DeviceSupport"), library.appendingPathComponent("Developer/Xcode/macOS DeviceSupport"),
                        library.appendingPathComponent("Developer/CoreSimulator/Caches"), home.appendingPathComponent(".npm")]
@@ -348,10 +422,11 @@ public enum JunkScanner {
 public enum StorageCleanup {
     /// Personal files from a storage scan that may be moved to the Trash after review.
     public static func item(for file: StorageFile, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> RemovalItem? {
-        guard blockedReason(file.url, home: home) == nil, let identity = FileIdentity.read(file.url),
+        guard blockedReason(file.url, home: home) == nil, let identity = file.identity,
+              FileIdentity.read(file.url) == identity,
               let signature = try? RemovalSignature.read(file.url),
-              // A different size means the file changed after the scan. lstat avoids Foundation's cached resource values.
-              currentAllocatedBytes(file.url) == file.allocatedBytes else { return nil }
+              currentAllocatedBytes(file.url) == file.allocatedBytes,
+              FileIdentity.read(file.url) == identity else { return nil }
         return RemovalItem(url: file.url, kind: .file, confidence: .exact, reason: "One of the largest files in this scan.", warning: nil, size: file.allocatedBytes,
                            identity: identity, signature: signature, parentPath: UninstallPlanner.canonicalParent(file.url), action: .trash, isRequired: false)
     }
@@ -369,4 +444,43 @@ public enum StorageCleanup {
         case .reviewRequired: return nil
         }
     }
+}
+
+private enum CleanupItemResult {
+    case item(RemovalItem)
+    case tooLargeToVerify(KeptItem)
+    case skipped
+}
+
+private func buildCleanupItem(
+    _ url: URL,
+    kind: RemovalKind,
+    confidence: MatchConfidence,
+    reason: String,
+    warning: String?,
+    signatureLimit: Int = RemovalSignature.defaultLimit
+) throws -> CleanupItemResult {
+    guard let identity = FileIdentity.read(url),
+          let signature = try RemovalSignature.read(url, limit: signatureLimit) else {
+        return .skipped
+    }
+    guard signature.coversDescendants else {
+        return .tooLargeToVerify(.init(url: url, reason: "Too many items to verify safely (>200,000)."))
+    }
+    let secrets = UninstallPlanner.credentialHint(url)
+    let combined = [warning, secrets].compactMap { $0 }.joined(separator: " ")
+    let item = RemovalItem(
+        url: url,
+        kind: kind,
+        confidence: confidence,
+        reason: reason,
+        warning: combined.isEmpty ? nil : combined,
+        size: try UninstallPlanner.allocatedSize(url),
+        identity: identity,
+        signature: signature,
+        parentPath: UninstallPlanner.canonicalParent(url),
+        action: .trash,
+        isRequired: false
+    )
+    return .item(item)
 }

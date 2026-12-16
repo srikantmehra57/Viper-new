@@ -12,15 +12,16 @@ Core use cases:
 - Uninstall an app, Homebrew package, or global npm package together with its confidently matched support files.
 - Find junk (caches, logs, temp files, Xcode data) and leftovers from apps that are no longer installed.
 - Find idle apps, background processes, and forgotten dev servers holding memory, and quit them.
-- Update Homebrew and npm packages, and find App Store updates.
+- Understand your Mac's hardware, battery wear and cycles, memory pressure, displays, and current health readings.
+- Update Homebrew and npm packages individually or with Update all, and review unverified App Store catalog notices.
 - Set up a Mac from a curated catalog of apps and command-line tools.
 
 ## Current status
 
-**Beta, version 1.0.0.** Every page described below works, with 136 unit tests on the core logic. Before a public release, Viper still needs:
+**Beta, version 1.0.0.** Automated tests cover core logic, app-model behavior, and Updates, Overview, System, Cleanup, and Uninstaller flows in an isolated UI-test app. Before a public release, Viper still needs:
 
 - Developer ID signing and notarization.
-- UI and accessibility testing.
+- Broader UI testing and a whole-app keyboard/VoiceOver audit.
 - Real package-manager installs, updates, and removals tested on a disposable Mac.
 
 See [Known limitations](#known-limitations).
@@ -29,30 +30,34 @@ See [Known limitations](#known-limitations).
 
 | Page | What it does |
 | --- | --- |
-| Overview | Disk capacity, last scan summary, and shortcuts to each page. |
-| Storage | Scans a chosen folder for a proportional space map, a category breakdown, and its 100/500/1,000 largest files. You can reveal files in Finder or review moving them to the Trash. Protected locations can't be selected. |
-| Uninstaller | Lists apps in `/Applications` and `~/Applications`, Homebrew formulae and casks, and global npm packages. Reviews the app or package and its related files (preferences, containers, caches, logs, LaunchAgents), each with evidence and warnings. |
-| Junk & Leftovers | *Junk*: caches, logs, old temp files, Xcode DerivedData, simulator caches, npm cache. Anything belonging to an open app is kept. *Leftovers*: files whose owning app is no longer installed. Nothing is preselected by default. |
-| Memory | Takes two process samples two seconds apart. Finds idle windowless apps, busy background processes, and localhost dev servers with no connections. Apps get a normal Quit and processes get SIGTERM. Force quit is offered only after a graceful stop fails. |
-| Updates | Checks Homebrew, global npm, and App Store apps. Homebrew and npm updates run one at a time and are verified afterwards. App Store results open the store listing. |
+| Smart Care | See available disk space at a glance. Click the arrow, drag it up, or press ⌘⇧M to check storage, junk, leftovers, updates, and health. Open a row to inspect the findings or choose which changes to apply. Scan details shows incomplete checks. |
+| Cleanup | Review caches, logs, old temporary files, Xcode data, and leftovers from removed apps. Nothing is preselected by default. Files belonging to running apps stay in place. |
+| Speed | Takes two process samples two seconds apart. Finds idle windowless apps, busy background processes, and localhost dev servers with no connections. Apps get a normal Quit and processes get SIGTERM. Force quit is offered only after a graceful stop fails. Also lists login and background items and opens System Settings to change them. |
+| Files | Scans a chosen folder for a proportional space map, a category breakdown, largest files, and large old files. Filter by size, type, modification date, and last opened. Reveal in Finder, Quick Look, or keep a file. Find exact duplicates and keep one original. Protected locations can't be selected. |
 | Privacy | Opens each Privacy & Security category in System Settings. Can reset one app's permissions with Apple's `tccutil`. |
-| Discover & Install | A built-in, validated catalog of 134 apps and tools with starter collections. Detects what's already installed and queues Homebrew/npm installs after a revalidating review. App Store and vendor-only apps open externally. |
-| Settings | Read-only/reviewed-changes mode, preselection, scan folders and exclusions, theme (Space or Website), menu-bar item, and update sources. Also shows removal history and journal recovery. |
+| Health | See hardware, battery, memory pressure, CPU, thermal state, display, drive, macOS, and network readings. Refresh on demand and copy a report without personal identifiers. Missing readings stay unavailable. |
+| Uninstaller | Lists apps in `/Applications` and `~/Applications`, Homebrew formulae and casks, and global npm packages. Sort by name, measured size, team, source, or last-known use. Each app row opens one uninstall review with optional related files. Paths distinguish duplicate copies. Missing ownership coverage keeps related data without blocking the app itself. |
+| Updates | Checks Homebrew, global npm, App Store catalog notices, and Sparkle feeds advertised by installed apps. Update all and Smart Care show a package review with dependency warnings before queueing eligible Homebrew and npm updates. Sparkle notices open the app; Viper does not download the update. App Store notices stay separate from confirmed updates. |
+| Get apps | A built-in, validated catalog of 134 apps and tools with starter collections. Detects what's already installed and queues Homebrew/npm installs after a revalidating review. App Store and vendor-only apps open externally. |
+| Quick tools | Press ⌘K to search for a page or check. Press ⇧⌘P to pin or unpin a result. Pinned tools also appear beside the Viper name in the sidebar. |
+| Settings | Manage reviewed changes and app behavior in General. Configure scan locations, exclusions, and kept files in Files. Choose update sources in Updates. Search Activity and put back files with recorded Trash paths. |
+
+See [the interface guide](docs/DESIGN.md) for the shared controls, typography, colors, and keyboard shortcuts.
 
 ## Tech stack
 
 - **Language:** Swift (tools 5.9, builds with Swift 6.x), Swift Package Manager. No third-party dependencies.
 - **UI:** SwiftUI, with AppKit for windows, panels, Finder/Trash handoff, and `NSRunningApplication`.
 - **Platform:** macOS 14+. Local builds are arm64; distribution builds are universal.
-- **External tools invoked:** `brew`, `npm`, `/usr/bin/tccutil`, `/bin/launchctl`. Each is called with a fixed argument array; nothing goes through a shell. Open-file and process data comes from libproc, and Apple-signature checks use the Security framework.
-- **Network:** only when you start an action. This means Homebrew/npm metadata, the iTunes Search API for App Store updates, and package installs.
+- **External tools invoked:** `brew`, `npm`, `/usr/bin/tccutil`, `/bin/launchctl`, `/usr/sbin/system_profiler`. Each is called with a fixed argument array; nothing goes through a shell. System readings also use public Mach, IOKit, CoreGraphics, and Network APIs. Open-file and process data comes from libproc, and Apple-signature checks use the Security framework.
+- **Network:** only when you start an action. This means Homebrew/npm metadata, the iTunes Search API for App Store catalog notices, Sparkle feeds named in an app’s Info.plist, and package installs.
 - **Persistence:** settings in `UserDefaults`; JSON journals in `~/Library/Application Support/Viper`; a metadata cache in `~/Library/Caches/Viper`.
 
 ## Architecture
 
-There are two SwiftPM targets:
+There are two production SwiftPM targets, plus core and app-model test targets:
 
-- **`ViperCore`** is a library with all domain logic: scanning, ownership and removal policy, planners, executors, package providers, the catalog, journals, and process execution. It has no UI and is what the tests cover.
+- **`ViperCore`** is a library with all domain logic: scanning, ownership and removal policy, planners, executors, package providers, the catalog, journals, and process execution. It has no UI and is covered by the core tests.
 - **`Viper`** is the SwiftUI app. One main-actor `AppModel` holds app state. Each feature adds its logic in an `extension AppModel` file next to its views.
 
 ```mermaid
@@ -69,7 +74,7 @@ For details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Repository structure
 
 ```
-Package.swift                 SwiftPM manifest (ViperCore, Viper, ViperCoreTests)
+Package.swift                 SwiftPM manifest (ViperCore, Viper, and their test targets)
 Sources/
 ├── Viper/                    The macOS app (SwiftUI)
 │   ├── App/                  Entry point, AppModel, settings, on-disk paths
@@ -82,6 +87,7 @@ Sources/
     ├── Catalog/              Built-in catalog, install planner, install journal
     ├── Packages/             Package providers, update checks, upgrades, permission reset
     ├── Memory/               Process sampling, memory advisor, stopper, usage history
+    ├── System/               Hardware/health snapshots, parser, concern rules, redacted report
     └── Support/              CommandRunner, shell environment, link allowlist, progress, journal store
 Tests/ViperCoreTests/         XCTest suites using temporary fixture directories
 Resources/                    Info.plist, bundled catalog icons and their sources
@@ -96,13 +102,14 @@ Prerequisites: macOS 14 or later and Xcode (or the Xcode Command Line Tools) wit
 ```sh
 git clone https://github.com/srikantmehra57/Viper.git
 cd Viper
+bash scripts/prepare-fonts.sh   # prepare Switzer for local builds
 swift test                      # build and run the unit tests
 swift run Viper                 # run the app directly from the package (development)
 bash scripts/build-app.sh       # build a release dist/Viper.app with a local signature
 open dist/Viper.app
 ```
 
-There is nothing to install beyond the toolchain, because there are no package dependencies. You can also open `Package.swift` in Xcode and run the `Viper` scheme.
+The app bundles Switzer from [Fontshare](https://www.fontshare.com/fonts/switzer) for process-local use. Build with Xcode 26 or newer to use native Liquid Glass on macOS 26 and later. Earlier systems use SwiftUI material. You can also open `Package.swift` in Xcode and run the `Viper` scheme.
 
 ## Environment variables
 
@@ -121,18 +128,19 @@ Never commit either value or any certificate.
 | --- | --- |
 | Build (also the type check) | `swift build` |
 | Test | `swift test` |
+| Native UI tests (full Xcode, unlocked desktop) | `bash scripts/test-ui.sh` |
 | Run | `swift run Viper` |
 | Release build | `swift build -c release` |
-| App bundle | `bash scripts/build-app.sh [debug\|release] [--skip-build] [--distribution]` |
+| App bundle | `bash scripts/build-app.sh [debug\|release] [--skip-build] [--distribution\|--smoke-test\|--preview]` |
 | Clean | `swift package clean` (build output is in `.build/` and `dist/`) |
 
-No linter or formatter is configured. Keep to the style of the file you're editing. CI (`.github/workflows/test.yml`) runs `swift test` and a release build on macOS 14. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+No linter or formatter is configured. Keep to the style of the file you're editing. CI (`.github/workflows/test.yml`) runs `swift test` and a release build on macOS 14. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [docs/TESTING.md](docs/TESTING.md) for isolated UI tests and remaining manual coverage.
 
 ## Architecture principles
 
 - **Read-only by default.** Every mutation checks `allowReviewedChanges` and that no journal needs review. It checks again before each item, not just at confirmation.
 - **Review, then revalidate.** Filesystem items carry an identity and fingerprint taken at review time. The executor rechecks them immediately before moving anything and skips anything that changed.
-- **Trash, never delete.** Files move to the Trash with `FileManager.trashItem`. Emptying the Trash is left to Finder.
+- **Trash, never delete.** App bundles use the Finder-style `NSWorkspace.recycle` operation; related files and cleanup use `FileManager.trashItem`. Put Back verifies the recorded Trash copy and checks that the original path is free. Older records without file identity need manual review in Finder. Emptying the Trash is left to Finder.
 - **Packages are removed by their own manager.** Homebrew and npm uninstall, install, and upgrade their own packages. Viper never deletes their files directly.
 - **No shell strings.** Commands are a fixed executable plus validated arguments, run with an allowlisted environment.
 - **Write-ahead journals.** A removal plan is written before the first change, and each outcome is recorded as it happens.
@@ -141,7 +149,7 @@ No linter or formatter is configured. Keep to the style of the file you're editi
 
 ## Known limitations
 
-- **No admin rights.** System-wide `/Library` items, root-owned apps, and installer-package (`pkg`) casks are reported, not removed or installed.
+- **No admin helper.** System-wide `/Library` items and installer-package (`pkg`) casks are reported, not removed or installed. macOS controls authorization for app Trash operations; cancellation or failure keeps related files.
 - **Uninstall finds confidently matched files only.** It doesn't follow package receipts, system extensions, privileged helpers, or vendor-named profile folders, so some data can remain.
 - **Junk ownership partly relies on names.** A cache folder that isn't named after a bundle identifier is matched to its app by name. Such items are never preselected, and folders that any process has open are kept.
 - **Privacy can't read grants.** macOS has no public API to read per-app grants, so Privacy can only open Settings or reset all of one app's permissions.
@@ -150,7 +158,8 @@ No linter or formatter is configured. Keep to the style of the file you're editi
 - **A double-forking package process can escape a cancel or timeout.** Children that are still in the process tree are stopped and reported.
 - **Very large apps are only partly fingerprinted.** For an app with more than 200,000 files, files added deep inside it after review would go to the Trash with it.
 - **The catalog is compiled in.** There is no remote catalog refresh or download-size estimate.
-- **Little real-world testing so far.** There are no UI or VoiceOver tests, and real installs, updates, and removals have not been run end-to-end on a disposable Mac. Only Apple silicon on a recent macOS has been exercised.
+- **Some system readings are unavailable.** Brightness depends on the display's public driver interface; Apple silicon and external screens may not expose it. CPU temperatures and fan speeds are not included. Health readings describe a snapshot and cannot certify hardware condition. See [the System plan](docs/SYSTEM.md).
+- **Limited real-world testing so far.** Automated UI tests cover Updates, Overview, System, Cleanup, and Uninstaller with fake providers and temporary fixtures. A full VoiceOver audit and real installs, updates, and removals on a disposable Mac remain open. Only Apple silicon on a recent macOS has been exercised live; Intel hardware is covered by parser fixtures.
 - **Not yet notarized.** Local builds are ad-hoc signed, so Gatekeeper won't treat them as a normal download.
 
 ## Documentation
@@ -159,3 +168,4 @@ No linter or formatter is configured. Keep to the style of the file you're editi
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): setup, commands, testing, release, conventions, pitfalls.
 - [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): rules and orientation for AI coding agents and new contributors.
 - [docs/DECISIONS.md](docs/DECISIONS.md): architectural decisions and why they were made.
+- [docs/SYSTEM.md](docs/SYSTEM.md): System feature scope, design, accuracy rules, and verification.

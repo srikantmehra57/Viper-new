@@ -13,6 +13,29 @@ final class StorageScannerTests: XCTestCase {
         if let root { try FileManager.default.removeItem(at: root) }
     }
 
+    func testRecordedDatesStayDistinctAndOldFilesRequireSizeAndAModificationDate() async throws {
+        let large = root.appendingPathComponent("archive.zip")
+        let tiny = root.appendingPathComponent("note.txt")
+        try Data(repeating: 1, count: 10_000_000).write(to: large)
+        try Data(repeating: 2, count: 64).write(to: tiny)
+        var largeTimes = [timeval](repeating: timeval(tv_sec: 0, tv_usec: 0), count: 2)
+        largeTimes[0].tv_sec = 1_600_000_000
+        largeTimes[1].tv_sec = 1_500_000_000
+        var tinyTimes = largeTimes
+        XCTAssertEqual(utimes(large.path, &largeTimes), 0)
+        XCTAssertEqual(utimes(tiny.path, &tinyTimes), 0)
+        let result = try await StorageScanner.scan(root: root, largestFileLimit: 10)
+        let scanned = try XCTUnwrap(result.largestFiles.first { $0.url.lastPathComponent == "archive.zip" })
+        XCTAssertEqual(scanned.modified, Date(timeIntervalSince1970: 1_500_000_000))
+        XCTAssertEqual(scanned.identity?.modificationDate, scanned.modified)
+        if let opened = scanned.opened {
+            XCTAssertNotEqual(opened, scanned.modified, "Last opened must not be copied from the modification date")
+        }
+        XCTAssertEqual(result.oldestFiles.map(\.url.lastPathComponent), ["archive.zip"])
+        XCTAssertFalse(result.oldestFiles.contains { $0.url.lastPathComponent == "note.txt" })
+        XCTAssertEqual(scanned.identity, FileIdentity.read(large))
+    }
+
     func testCountsFilesClassifiesAndDoesNotFollowSymbolicLinks() async throws {
         let file = root.appendingPathComponent("notes.txt")
         try Data(repeating: 65, count: 16_384).write(to: file)

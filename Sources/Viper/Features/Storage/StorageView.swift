@@ -1,285 +1,327 @@
 import SwiftUI
 import ViperCore
 
-struct CapacityCard: View {
-    @EnvironmentObject private var model: AppModel
-    var body: some View {
-        Card(color: Palette.blue) {
-            HStack {
-                Label(model.capacity?.name ?? "Disk capacity", systemImage: "internaldrive").font(.system(size: 13.5, weight: .medium))
-                Spacer()
-                Eyebrow(text: "VOLUME")
-            }
-            if let capacity = model.capacity {
-                let used = min(1, max(0, Double(capacity.usedBytes) / Double(max(1, capacity.totalBytes))))
-                // Website draws one solid ink for "used"; Space lights it with a blue-to-violet blend.
-                let usedColors = Palette.isWebsite ? [Palette.signal] : [Palette.blue, Palette.lavender]
-                HStack(spacing: 22) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(bytes(capacity.availableBytes)).font(.system(size: Palette.isWebsite ? 32 : 34, weight: Palette.isWebsite ? .semibold : .light)).tracking(-1.2).monospacedDigit()
-                                .contentTransition(.numericText())
-                            Text("available of \(bytes(capacity.totalBytes))").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                                .lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                        GlowMeter(fraction: used, colors: usedColors, height: 9)
-                            .accessibilityLabel("\(bytes(capacity.usedBytes)) used, \(bytes(capacity.availableBytes)) available")
-                        HStack(spacing: 14) {
-                            HStack(spacing: 5) {
-                                Swatch(color: usedColors[0], size: 6)
-                                Text("\(bytes(capacity.usedBytes)) used")
-                            }
-                            HStack(spacing: 5) {
-                                Swatch(color: Palette.isWebsite ? Palette.ink.opacity(0.22) : Palette.slate, size: 6)
-                                Text("\(bytes(capacity.availableBytes)) available")
-                            }
-                        }.font(.system(size: 11)).foregroundStyle(Palette.muted).lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    RingGauge(fraction: used, size: 112, lineWidth: Palette.isWebsite ? 6 : 9, colors: usedColors) {
-                        VStack(spacing: 2) {
-                            Text("\(Int((used * 100).rounded()))%")
-                                .font(.system(size: Palette.isWebsite ? 22 : 24, weight: Palette.isWebsite ? .semibold : .medium)).monospacedDigit()
-                            Text("USED").font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .tracking(1).foregroundStyle(Palette.muted)
-                        }
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Volume space used")
-                    .accessibilityValue("\(bytes(capacity.usedBytes)) of \(bytes(capacity.totalBytes))")
-                }
-                Text(capacity.purgeableBytes > 0
-                     ? "Available includes \(bytes(capacity.purgeableBytes)) macOS can free automatically."
-                     : "Volume usage includes macOS and data outside the folder you scan.")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
-            } else {
-                InfoLine(text: model.capacityError ?? "Capacity is unavailable.")
-            }
-        }
-    }
+private enum StorageListKind: String, CaseIterable, Hashable {
+    case largest = "Largest"
+    case old = "Old"
 }
 
 struct StorageView: View {
     @EnvironmentObject private var model: AppModel
     @State private var filter: StorageCategory?
     @State private var search = ""
+    @State private var listKind: StorageListKind = .largest
+    @State private var minimumBytes: Int64 = 0
+    @State private var olderThan: Int?
+    @State private var dateBasis: StorageDateBasis = .modified
     var body: some View {
-        PageHeading("Storage", subtitle: model.selectedFolder.path) {
-            Button("Choose folder") { model.chooseFolder() }.buttonStyle(GlowButtonStyle(.secondary))
+        PageHeading("Storage explorer", subtitle: displayPath(model.selectedFolder)) {
+            Button { model.chooseFolder() } label: { Label("Choose folder", systemImage: "folder") }
+                .buttonStyle(ViperButtonStyle(.secondary, compact: true))
                 .disabled(model.scanning || model.storageCleanup.working)
             if model.scanning {
-                Button("Cancel scan") { model.cancelScan() }.buttonStyle(GlowButtonStyle(.secondary))
+                Button("Cancel scan") { model.cancelScan() }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
             } else {
-                Button { filter = nil; search = ""; model.startScan() } label: { Label(model.scan == nil ? "Scan folder" : "Scan again", systemImage: "viewfinder") }
-                    .buttonStyle(GlowButtonStyle()).disabled(model.storageCleanup.working)
+                Button { filter = nil; search = ""; model.startScan() } label: { Label(model.scan == nil ? "Scan" : "Scan again", systemImage: "arrow.clockwise") }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.storageCleanup.working)
             }
         }
-        .onChange(of: model.selectedFolder) { _, _ in filter = nil; search = "" }
-        CapacityCard()
+        .onChange(of: model.selectedFolder) { _, _ in filter = nil; search = ""; listKind = .largest; minimumBytes = 0; olderThan = nil; dateBasis = .modified }
         if model.scanning {
-            HStack(spacing: 12) {
-                ScanPulse()
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Looking through your files…").font(.system(size: 13, weight: .semibold))
-                    if let progress = model.progress {
-                        Text("\(progress.files.formatted()) files · \(bytes(progress.allocatedBytes)) on disk · \(progress.currentFolder)")
-                            .font(.system(size: 11)).foregroundStyle(Palette.muted).lineLimit(1)
-                    } else { Text("Preparing the scan. You can cancel at any time.").font(.system(size: 11)).foregroundStyle(Palette.muted) }
-                }
-            }
+            StorageScanProgressView(progress: model.scanProgress)
         } else if let message = model.scanMessage {
-            InfoLine(text: message, icon: model.scan == nil ? "info.circle" : "checkmark.circle")
-        } else {
-            InfoLine(text: "Scans stay on this volume. Cloud-only files and symbolic links are skipped. Your exclusions and hidden-file preference apply.")
+            NoticeLine(text: message, color: model.scan == nil ? Palette.blue : Palette.mint)
         }
         if let result = model.scan {
-            scanSummary(result)
             if !model.storageCleanup.outcomes.isEmpty { CleanupResultCard(target: .storage) }
             if !model.storageSelection.isEmpty || model.storageCleanup.working {
-                let selected = result.largestFiles.filter { model.storageSelection.contains($0.id) }
-                CleanupActionBar(target: .storage, count: selected.count, size: selected.reduce(0) { $0 + $1.allocatedBytes }) { model.cleanSelected(.storage) }
+                let selected = model.selectedStorageCleanupFiles(for: result)
+                CleanupActionBar(target: .storage, count: selected.count, size: selected.reduce(0) { $0 + $1.allocatedBytes }) { model.withChangeConsent { model.cleanSelected(.storage) } }
             }
+            scanSummary(result)
             fileList(result)
+            DuplicateSection()
         } else if !model.scanning {
             if let summary = model.scanSummary, summary.root == model.selectedFolder.path {
                 savedSummary(summary)
+            } else {
+                EmptyPanel(icon: "folder", title: "See where your space goes",
+                           detail: "Scan a folder to map it and list up to \(model.settings.storageResultLimit.formatted()) of its largest files. Downloads is a good first look.")
             }
-            EmptyPanel(icon: "magnifyingglass", title: "Your files have a story.", detail: "Scan a folder to see its categories and up to \(model.settings.storageResultLimit.formatted()) largest files. Try Downloads for a quick first look.")
+            DuplicateSection()
         }
+        Footnote(text: "Scans stay on this volume. Cloud-only files and symbolic links are skipped, and your exclusions and hidden-file preference apply.")
     }
 
     private func savedSummary(_ summary: StoredScanSummary) -> some View {
-        Card {
-            HStack {
-                Text("Last scan").font(.cardTitle)
-                Spacer()
-                Text(summary.completedAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 11)).foregroundStyle(Palette.muted)
-            }
-            Text("\(summary.files.formatted()) files · \(bytes(summary.allocatedBytes)) allocated. This is an estimate kept from the last scan. Scan again to see the largest files.")
-                .font(.system(size: 12)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("Last scan", detail: summary.completedAt.formatted(date: .abbreviated, time: .shortened))
+            StatsCard(stats: [
+                .init(label: "On disk", value: bytes(summary.allocatedBytes), caption: "Estimate from the last scan"),
+                .init(label: "Files", value: summary.files.formatted())
+            ])
             if !summary.largestFolders.isEmpty {
-                ForEach(summary.largestFolders, id: \.path) { folder in
-                    HStack {
-                        Text(folder.name).lineLimit(1)
-                        Spacer()
-                        Text(bytes(folder.allocatedBytes)).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.muted)
-                        Button("Look inside") { model.lookInside(URL(fileURLWithPath: folder.path)) }
-                            .buttonStyle(GlowButtonStyle(.secondary, compact: true)).disabled(model.storageCleanup.working)
-                    }.font(.system(size: 12))
+                ListCard {
+                    ForEach(summary.largestFolders, id: \.path) { folder in
+                        HStack(spacing: 12) {
+                            RowGlyph(symbol: "folder", size: 28)
+                            RowText(title: folder.name)
+                            Spacer()
+                            RowValue(text: bytes(folder.allocatedBytes), muted: true)
+                            Button("Look inside") { model.lookInside(URL(fileURLWithPath: folder.path)) }
+                                .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.storageCleanup.working)
+                        }
+                        .listRow(inset: 56)
+                    }
                 }
             }
+            Footnote(text: "Scan again to see the largest files.")
         }
     }
 
     private func scanSummary(_ result: ScanResult) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: PageMetrics.sectionSpacing) {
             if !model.storageCleanup.outcomes.isEmpty {
-                InfoLine(text: "This scan predates the cleanup results below. Scan again to update the space map and totals.", icon: "arrow.clockwise")
+                NoticeLine(text: "This scan predates the cleanup above. Scan again to update the map and totals.", color: Palette.blue)
             } else if Date().timeIntervalSince(result.completedAt) > 1_800 {
-                InfoLine(text: "This scan is over 30 minutes old. Sizes and contents may have changed; scan again for current numbers.", icon: "clock.badge.exclamationmark")
+                NoticeLine(text: "This scan is over 30 minutes old. Sizes may have changed; scan again for current numbers.", color: Palette.blue)
             }
+            StatsCard(stats: [
+                .init(label: "On disk", value: bytes(result.allocatedBytes), caption: "Not reclaimable space"),
+                .init(label: "Files counted", value: result.files.formatted(),
+                      caption: "Scanned " + RelativeDateTimeFormatter().localizedString(for: result.completedAt, relativeTo: Date())),
+                .init(label: "Coverage", value: result.hasLimitedCoverage ? "Partial" : "Complete",
+                      caption: result.unreadableCount > 0 ? "\(result.unreadableCount.formatted()) unreadable" : "Everything readable",
+                      tint: result.hasLimitedCoverage ? Palette.yellow : nil)
+            ])
             StorageMapCard(result: result).disabled(model.storageCleanup.working)
-            HStack(spacing: 14) {
-                metric("ALLOCATED", value: bytes(result.allocatedBytes), color: Palette.lavender)
-                metric("FILES COUNTED", value: result.files.formatted(), color: Palette.mint)
-                metric("COVERAGE", value: result.hasLimitedCoverage ? "Partial" : "Accessible files", color: result.hasLimitedCoverage ? Palette.yellow : Palette.blue)
-            }
-            Card {
-                HStack {
-                    Text("By file type").font(.cardTitle)
-                    Spacer()
-                    Text("Scanned \(RelativeDateTimeFormatter().localizedString(for: result.completedAt, relativeTo: Date()))")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted).help(result.completedAt.formatted(date: .abbreviated, time: .standard))
-                }
-                if result.allocatedBytes > 0 {
-                    CategoryBar(result: result).accessibilityHidden(true)
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                        ForEach(StorageCategory.allCases) { category in
-                            if let size = result.categories[category], size > 0 {
-                                let selected = filter == category
-                                Button { filter = selected ? nil : category } label: {
-                                    HStack(spacing: 8) {
-                                        Swatch(color: Palette.category(category), size: 8, glow: 4, glowOpacity: 0.8)
-                                        Text(category.rawValue).lineLimit(1)
-                                        Spacer(minLength: 6)
-                                        Text(storageShare(size, of: result.allocatedBytes)).foregroundStyle(Palette.muted)
-                                        Text(bytes(size)).foregroundStyle(Palette.ink)
-                                    }
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .padding(.horizontal, 9).padding(.vertical, 8)
-                                    .background {
-                                        let shape = RoundedRectangle(cornerRadius: Palette.isWebsite ? 7 : 9, style: .continuous)
-                                        if Palette.isWebsite {
-                                            shape.fill(selected ? Palette.category(category).opacity(0.14) : Palette.surface.opacity(0.7))
-                                                .overlay { shape.strokeBorder(selected ? Palette.category(category).opacity(0.7) : Palette.line, lineWidth: 1) }
-                                        } else {
-                                            shape.fill(selected ? Palette.category(category).opacity(0.14) : Color.white.opacity(0.03))
-                                        }
-                                    }
-                                    .contentShape(RoundedRectangle(cornerRadius: 9))
-                                }
-                                .buttonStyle(.plain)
-                                .modifier(FocusHalo(kind: .rounded(9)))
-                                .accessibilityLabel("\(category.rawValue), \(bytes(size)), \(storageShare(size, of: result.allocatedBytes)) of this scan")
-                                .accessibilityHint("Filter the largest-file list")
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                            }
-                        }
-                    }
-                    Text("Select a type to filter the largest-file list. Totals include all files counted in this folder.")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                } else {
-                    InfoLine(text: "No allocated file space to break down in this folder.")
-                }
-                Disclosure("How this is counted") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("File contents: \(bytes(result.logicalBytes)). Allocated disk space: \(bytes(result.allocatedBytes)). APFS clones, compression, snapshots, and purgeable storage can make these totals differ from your disk’s used space. These are not reclaimable-space estimates.")
-                        Text("Skipped: \(result.skippedLinks) symbolic links, \(result.skippedCloudItems) cloud-only items, \(result.duplicateHardLinks) duplicate hard links, and \(result.omittedVolumes) entries on other volumes.")
-                        Text("Unreadable items: \(result.unreadableCount). Categories are estimates based on file extensions and locations; system files are not independently classified.")
-                        ForEach(result.unreadableExamples, id: \.self) { Text($0).textSelection(.enabled) }
-                    }.font(.system(size: 11)).foregroundStyle(Palette.muted).padding(.top, 8)
-                }.font(.system(size: 12))
-                if result.unreadableCount > 0 {
-                    HStack {
-                        InfoLine(text: "Some locations couldn’t be read. You can allow broader access, then scan again.", icon: "exclamationmark.circle")
-                        Spacer()
-                        Button("Access settings") { model.openSettings("com.apple.preference.security?Privacy_AllFiles") }.buttonStyle(LinkButtonStyle())
-                    }
-                }
-            }
+            fileTypes(result)
         }
     }
 
-    private func metric(_ title: String, value: String, color: Color) -> some View {
-        Card(color: color) {
-            HStack(spacing: 6) {
-                Swatch(color: color, size: 6, glow: 4)
-                Eyebrow(text: title)
+    private func fileTypes(_ result: ScanResult) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("By file type") {
+                if filter != nil {
+                    Button("Show all") { filter = nil }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                }
             }
-            Text(value).font(.system(size: 24, weight: Palette.isWebsite ? .semibold : .medium)).tracking(-0.6).lineLimit(1).minimumScaleFactor(0.8)
-                .foregroundStyle(Palette.titleGradient)
-            if title == "ALLOCATED" {
-                Text("Estimate, not reclaimable space").font(.system(size: 10)).foregroundStyle(Palette.muted)
+            VStack(alignment: .leading, spacing: 14) {
+                if result.allocatedBytes > 0 {
+                    CategoryBar(result: result).accessibilityHidden(true)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], alignment: .leading, spacing: 6) {
+                        ForEach(StorageCategory.allCases) { category in
+                            if let size = result.categories[category], size > 0 {
+                                CategoryChip(category: category, size: size, total: result.allocatedBytes, selected: filter == category) {
+                                    filter = filter == category ? nil : category
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("No allocated file space to break down in this folder.").font(.copy).foregroundStyle(Palette.muted)
+                }
             }
+            .padding(18)
+            .background(TileSurface(radius: PageMetrics.cardRadius))
+            Disclosure("How this is counted") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("File contents: \(bytes(result.logicalBytes)). Allocated disk space: \(bytes(result.allocatedBytes)). APFS clones, compression, snapshots, and purgeable storage can make these totals differ from your disk’s used space. These are not reclaimable-space estimates.")
+                    Text("Skipped: \(result.skippedLinks) symbolic links, \(result.skippedCloudItems) cloud-only items, \(result.duplicateHardLinks) duplicate hard links, and \(result.omittedVolumes) entries on other volumes.")
+                    Text("Unreadable items: \(result.unreadableCount). Categories are estimates based on file extensions and locations; system files are not independently classified.")
+                    ForEach(result.unreadableExamples, id: \.self) { Text($0).textSelection(.enabled) }
+                    if result.unreadableCount > 0 {
+                        Button("Allow Full Disk Access…") { model.openSettings("com.apple.preference.security?Privacy_AllFiles") }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                    }
+                }.font(.captionText).foregroundStyle(Palette.muted).padding(.top, 8)
+            }.font(.captionText)
         }
     }
 
     private func fileList(_ result: ScanResult) -> some View {
         let removed = Set(model.storageCleanup.outcomes.filter { $0.result.succeeded && !$0.restored }.map(\.id))
-        let files = result.largestFiles.filter {
-            !removed.contains($0.id) && (filter == nil || $0.category == filter) && (search.isEmpty || $0.url.path.localizedCaseInsensitiveContains(search))
-        }
-        return Card {
-            HStack {
-                Text("The biggest files").font(.cardTitle)
-                Spacer()
-                Tag(text: "TOP \(result.largestFiles.count) · ON DISK")
+        let source = listKind == .largest ? result.largestFiles : result.oldestFiles
+        let visible = source.filter { !removed.contains($0.id) }
+        let matches = StorageFileList.match(visible, minimumBytes: minimumBytes, category: filter, basis: dateBasis, olderThan: olderThan,
+                                            search: search, excluded: Set(model.settings.keptFiles))
+        let ageSelection = StorageFileList.selection(forAgeOf: matches.files)
+        return VStack(alignment: .leading, spacing: PageMetrics.sectionHeaderSpacing) {
+            SectionHeader(listKind == .largest ? "Largest files" : "Large, old files",
+                          detail: listKind == .largest ? "Top \(result.largestFiles.count)" : "\(bytes(StorageFileList.oldCandidateMinimum)) and up") {
+                SegmentedTabs(options: StorageListKind.allCases, title: \.rawValue, selection: $listKind)
+                    .accessibilityIdentifier("storage.fileList")
+                    .help(dateExplanation)
             }
-            HStack {
-                SearchField(placeholder: "Search largest files", text: $search)
-                ViperSelect(title: "Category", selection: $filter, options: [("All categories", Optional<StorageCategory>.none)] + StorageCategory.allCases.map { ($0.rawValue, Optional($0)) }).frame(width: 180)
+            VStack(spacing: 10) {
+                SearchField(placeholder: "Search these files", text: $search)
+                HStack(spacing: 10) {
+                    ViperSelect(title: "Category", selection: $filter, options: [("All types", Optional<StorageCategory>.none)] + StorageCategory.allCases.map { ($0.rawValue, Optional($0)) })
+                    ViperSelect(title: "Minimum size", selection: $minimumBytes, options: sizeOptions)
+                    ViperSelect(title: "Date", selection: $dateBasis, options: [("Modified", StorageDateBasis.modified), ("Last opened", StorageDateBasis.opened)])
+                    ViperSelect(title: "Age", selection: $olderThan, options: ageOptions)
+                }
             }
-            if files.isEmpty {
-                Text(result.files == 0 ? "No accessible regular files were found in this folder." : "No files match these filters within the \(result.largestFiles.count) retained results.")
-                    .font(.system(size: 13)).foregroundStyle(Palette.muted).padding(.vertical, 20)
+            .accessibilityIdentifier("storage.filters")
+            if matches.unknownDates > 0 {
+                NoticeLine(text: "\(matches.unknownDates) file\(matches.unknownDates == 1 ? "" : "s") \(matches.unknownDates == 1 ? "has" : "have") no \(dateBasis == .modified ? "modification" : "last-opened") date, so this age filter leaves \(matches.unknownDates == 1 ? "it" : "them") out. Unknown doesn’t mean old.", color: Palette.blue)
+                    .accessibilityIdentifier("storage.unknownDates")
+            }
+            if matches.files.isEmpty {
+                EmptyPanel(icon: "doc.text.magnifyingglass", title: "No matching files", detail: emptyFileMessage(result))
             } else {
-                LazyVStack(spacing: 2) {
-                    ForEach(files) { file in
-                        FileRow(file: file)
+                ListCard {
+                    LazyVStack(spacing: 0) {
+                        ForEach(matches.files) { file in
+                            FileRow(file: file, ageSelected: ageSelection.contains(file.id))
+                        }
                     }
                 }
             }
-            InfoLine(text: "Large doesn’t mean unnecessary. Select files you’re sure about; each is re-checked (best effort) before it moves to the Trash. Files inside apps and system locations can’t be selected.")
+            Footnote(text: (matches.kept > 0 ? "\(matches.kept) kept file\(matches.kept == 1 ? "" : "s") hidden; manage them in Settings. " : "")
+                     + "Large or old doesn’t mean unneeded. Nothing is ticked by age, personal files stay unticked until you choose them, and each file is checked again before it moves to the Trash.")
         }
+    }
+
+    private var dateExplanation: String {
+        listKind == .old
+            ? "Modified is when the contents last changed. Last opened is the file system’s recorded read time. This list keeps files of at least \(bytes(StorageFileList.oldCandidateMinimum)) with a known modification date. A missing date stays unknown."
+            : "Modified is when the contents last changed. Last opened is the file system’s recorded read time, and a missing one stays unknown. It is not treated as the modification date."
+    }
+
+    private var sizeOptions: [(String, Int64)] {
+        [("Any size", 0), ("10 MB", 10_000_000), ("100 MB", 100_000_000), ("1 GB", 1_000_000_000)]
+    }
+
+    private var ageOptions: [(String, Int?)] {
+        [("Any date", nil), ("Older than 30 days", 30), ("Older than 6 months", 182), ("Older than 1 year", 365), ("Older than 2 years", 730)]
+    }
+
+    private func emptyFileMessage(_ result: ScanResult) -> String {
+        if result.files == 0 { return "No accessible regular files were found in this folder." }
+        if listKind == .old, result.oldestFiles.isEmpty {
+            return "No files of at least \(bytes(StorageFileList.oldCandidateMinimum)) had a recorded modification date."
+        }
+        let retained = listKind == .largest ? result.largestFiles.count : result.oldestFiles.count
+        return "No files match these filters within the \(retained) retained results."
     }
 }
 
 private struct FileRow: View {
     @EnvironmentObject private var model: AppModel
     let file: StorageFile
+    /// Always false. Age filtering must not check the box, including for personal files.
+    var ageSelected = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let blocked = StorageCleanup.blockedReason(file.url)
+        let personal = StorageFileList.isPersonal(file.category)
+        let selected = model.storageSelection.contains(file.id)
         HStack(spacing: 12) {
-            Toggle(isOn: Binding(get: { model.storageSelection.contains(file.id) }, set: { on in
+            Toggle(isOn: Binding(get: { selected || ageSelected }, set: { on in
                 if on { model.storageSelection.insert(file.id) } else { model.storageSelection.remove(file.id) }
             })) { EmptyView() }
-                .toggleStyle(ViperCheckboxStyle()).disabled(blocked != nil || model.storageCleanup.working)
-                .help(blocked ?? "Select to move to the Trash").accessibilityLabel("Select \(file.url.lastPathComponent)")
-            Image(systemName: "doc.fill").font(.system(size: 15)).frame(width: 36, height: 36)
-                .glowTile(Palette.category(file.category), radius: 10, glow: hovering)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(file.url.lastPathComponent).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                Text(blocked.map { "Can’t be removed here · " + $0 } ?? file.url.deletingLastPathComponent().path).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                .toggleStyle(.checkbox).disabled(blocked != nil || model.storageCleanup.working)
+                .help(blocked ?? (personal ? "Personal file. Age does not select it; you can choose it yourself." : "Select to move to the Trash"))
+                .accessibilityLabel("Select \(file.url.lastPathComponent)")
+            FileKindGlyph(category: file.category)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(file.url.lastPathComponent).font(.rowTitle).lineLimit(1).truncationMode(.middle)
+                    if personal { Tag(text: "Personal") }
+                }
+                Text(dateLine).font(.captionText).foregroundStyle(Palette.muted).lineLimit(1)
+                    .accessibilityIdentifier("storage.dates.\(file.url.lastPathComponent)")
+                Text(blocked.map { "Can’t be removed here · " + $0 } ?? displayPath(file.url.deletingLastPathComponent()))
+                    .font(.smallText).foregroundStyle(Palette.faint)
                     .lineLimit(1).truncationMode(.middle)
             }.help(file.url.path)
             Spacer(minLength: 8)
-            Text(bytes(file.allocatedBytes)).font(.system(size: 12, weight: .semibold, design: .monospaced))
-            Button { model.reveal(file.url) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 15)) }
-                .buttonStyle(IconButtonStyle()).help("Reveal in Finder").accessibilityLabel("Reveal \(file.url.lastPathComponent) in Finder")
-        }.padding(.vertical, 10).padding(.horizontal, 10)
-            .rowHighlight(hovering: hovering, selected: model.storageSelection.contains(file.id))
-            .onHover { hovering = $0 }
+            HStack(spacing: 6) {
+                Button { model.quickLook(file.url) } label: { Image(systemName: "eye") }
+                    .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Quick Look").accessibilityLabel("Quick Look \(file.url.lastPathComponent)")
+                Button { model.reveal(file.url) } label: { Image(systemName: "arrow.up.right.square") }
+                    .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Reveal in Finder").accessibilityLabel("Reveal \(file.url.lastPathComponent) in Finder")
+                Button { model.keepStorageFile(file) } label: { Image(systemName: "pin") }
+                    .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Keep this file. It stays on disk and leaves this cleanup list.")
+                    .accessibilityLabel("Keep \(file.url.lastPathComponent)")
+                    .disabled(model.storageCleanup.working)
+            }
+            .opacity(hovering ? 1 : 0.8)
+            RowValue(text: bytes(file.allocatedBytes)).frame(minWidth: 64, alignment: .trailing)
+        }
+        .listRow(hovering: hovering, selected: selected, inset: 72)
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .onHover { hovering = $0 }
+    }
+
+    private var dateLine: String {
+        "Modified \(StorageViewDate.phrase(file.modified)) · Last opened \(StorageViewDate.phrase(file.opened))"
+    }
+}
+
+/// A file's type as a rounded-square badge tinted by its category, matching `RowGlyph`.
+private struct FileKindGlyph: View {
+    let category: StorageCategory
+    var body: some View {
+        RowGlyph(symbol: symbol, size: 30, tint: Palette.category(category))
+    }
+
+    private var symbol: String {
+        switch category {
+        case .applications: return "square.grid.2x2"
+        case .documents: return "doc.text"
+        case .images: return "photo"
+        case .video: return "film"
+        case .audio: return "waveform"
+        case .archives: return "archivebox"
+        case .development: return "chevron.left.forwardslash.chevron.right"
+        case .other: return "doc"
+        }
+    }
+}
+
+/// One file type in the breakdown: colour dot, name, share, and size. Selecting it filters the file list.
+private struct CategoryChip: View {
+    let category: StorageCategory
+    let size: Int64
+    let total: Int64
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: PageMetrics.controlRadius, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle().fill(Palette.category(category)).frame(width: 7, height: 7)
+                Text(category.rawValue).font(.switzer(size: 12, weight: .medium)).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(bytes(size)).font(.captionText).monospacedDigit().foregroundStyle(selected ? Palette.ink : Palette.muted)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background {
+                shape.fill(selected ? Palette.selection : (hovering ? Palette.hover : .clear))
+                    .overlay(shape.strokeBorder(Palette.blue.opacity(selected ? 0.30 : 0), lineWidth: 1))
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .modifier(FocusHalo(kind: .rounded(PageMetrics.controlRadius)))
+        .accessibilityLabel("\(category.rawValue), \(bytes(size)), \(storageShare(size, of: total)) of this scan")
+        .accessibilityHint("Filter the largest-file list")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("\(storageShare(size, of: total)) of this scan")
+    }
+}
+
+private enum StorageViewDate {
+    static func phrase(_ date: Date?) -> String {
+        guard let date else { return "unknown" }
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
 }
 
@@ -294,7 +336,7 @@ private func storageShare(_ count: Int64, of total: Int64) -> String {
 private func mapColor(_ item: StorageMapItem, index: Int) -> Color {
     if item.kind == .remaining { return Palette.seriesRest }
     // Space keeps its original tile order; the Website theme leads with the site's orange.
-    let order = Palette.isWebsite ? [0, 1, 3, 2, 4, 7] : [3, 0, 1, 2, 4, 7]
+    let order = [0, 1, 3, 2, 4, 7]
     return Palette.series[order[index % order.count]]
 }
 
@@ -311,50 +353,46 @@ private struct StorageMapCard: View {
         let items = result.mapItems
         let shownFolders = Set(items.filter { $0.kind == .folder }.compactMap(\.url))
         let moreFolders = result.largestFolders.filter { !shownFolders.contains($0.url) }
-        Card(color: Palette.blue) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Space map").font(.cardTitle)
-                    Text("Area compares \(bytes(result.allocatedBytes)) counted inside \(result.root.lastPathComponent), not the whole volume.")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Tag(text: result.hasLimitedCoverage ? "PARTIAL SCAN" : "FOLDER SCAN", color: result.hasLimitedCoverage ? Palette.yellow : Palette.blue)
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader("Space map", detail: "\(bytes(result.allocatedBytes)) inside \(result.root.lastPathComponent)") {
+                if result.hasLimitedCoverage { Tag(text: "Partial scan", color: Palette.yellow) }
             }
             if items.isEmpty {
-                InfoLine(text: "There’s no allocated file space to map in this folder. Try scanning a different folder.")
+                EmptyPanel(icon: "square.grid.3x3.square", title: "Nothing to map", detail: "There’s no allocated file space to map in this folder.")
             } else {
-                StorageTreemap(items: items, total: result.allocatedBytes, activate: activate)
-                    .frame(height: 270).padding(3).glassPanel(radius: 16)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Space map for \(result.root.lastPathComponent)")
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
-                    ForEach(items.indices, id: \.self) { index in
-                        StorageMapLegend(item: items[index], color: mapColor(items[index], index: index),
-                                         total: result.allocatedBytes, activate: activate)
+                VStack(spacing: 0) {
+                    StorageTreemap(items: items, total: result.allocatedBytes, activate: activate)
+                        .frame(height: 280).padding(6)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Space map for \(result.root.lastPathComponent)")
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 2) {
+                        ForEach(items.indices, id: \.self) { index in
+                            StorageMapLegend(item: items[index], color: mapColor(items[index], index: index),
+                                             total: result.allocatedBytes, activate: activate)
+                        }
                     }
+                    .padding(.horizontal, 8).padding(.vertical, 8)
+                    .overlay(alignment: .top) { Rectangle().fill(Palette.line).frame(height: 1) }
                 }
+                .background(TileSurface(radius: PageMetrics.cardRadius))
                 if !moreFolders.isEmpty {
                     Disclosure("More folders (\(moreFolders.count))") {
-                        VStack(alignment: .leading, spacing: 8) {
+                        ListCard {
                             ForEach(moreFolders, id: \.url) { folder in
-                                HStack(spacing: 10) {
-                                    Image(systemName: "folder.fill").foregroundStyle(Palette.muted)
-                                    Text(folder.name).lineLimit(1).truncationMode(.middle)
+                                HStack(spacing: 12) {
+                                    RowGlyph(symbol: "folder", size: 28)
+                                    RowText(title: folder.name, subtitle: "\(folder.files.formatted()) files")
                                     Spacer(minLength: 8)
-                                    Text("\(bytes(folder.allocatedBytes)) · \(folder.files.formatted()) files")
-                                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+                                    RowValue(text: bytes(folder.allocatedBytes), muted: true)
                                     Button("Look inside") { model.lookInside(folder.url) }
-                                        .buttonStyle(GlowButtonStyle(.secondary, compact: true))
+                                        .buttonStyle(ViperButtonStyle(.secondary, compact: true))
                                 }
+                                .listRow(inset: 56)
                             }
                         }.padding(.top, 8)
-                    }.font(.system(size: 12))
+                    }.font(.captionText)
                 }
-                Text("Click a folder to scan inside or a file to reveal in Finder. Smaller items are grouped as Other; excluded and unreadable locations are omitted.")
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                Footnote(text: "Click a folder to look inside, or a file to reveal it in Finder. Smaller items are grouped as Other.")
             }
         }
     }
@@ -401,7 +439,7 @@ private struct StorageMapTile: View {
             if item.url != nil {
                 Button { activate(item) } label: { surface }
                     .buttonStyle(.plain)
-                    .modifier(FocusHalo(kind: .rounded(12)))
+                    .modifier(FocusHalo(kind: .rounded(PageMetrics.controlRadius)))
                     .onHover { hovering = $0 }
                     .animation(reduceMotion ? nil : Motion.hover, value: hovering)
                     .accessibilityLabel(mapDescription(item, total: total))
@@ -415,38 +453,27 @@ private struct StorageMapTile: View {
 
     private var surface: some View {
         GeometryReader { geometry in
-            let shape = RoundedRectangle(cornerRadius: Palette.isWebsite ? 6 : 12, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
             ZStack(alignment: .topLeading) {
-                if Palette.isWebsite {
-                    // Flat ink wash in the tile's series colour, with a solid rule along the top edge.
-                    shape.fill(Palette.surface)
-                    shape.fill(color.opacity(hovering ? 0.26 : 0.15))
-                    Rectangle().fill(color).frame(height: 2).frame(maxHeight: .infinity, alignment: .top)
-                    shape.strokeBorder(color.opacity(hovering ? 0.9 : 0.4), lineWidth: 1)
-                } else {
-                    shape.fill(Color.white.opacity(0.035))
-                    shape.fill(RadialGradient(colors: [color.opacity(hovering ? 0.52 : 0.38), color.opacity(0.12), .clear],
-                                              center: .topLeading, startRadius: 0, endRadius: max(geometry.size.width, geometry.size.height)))
-                    shape.strokeBorder(color.opacity(hovering ? 0.7 : 0.35), lineWidth: 1)
-                }
+                shape.fill(color.opacity(hovering ? 0.23 : 0.12))
+                shape.strokeBorder(color.opacity(hovering ? 0.7 : 0.28), lineWidth: 1)
                 if geometry.size.width >= 90 && geometry.size.height >= 48 {
                     VStack(alignment: .leading, spacing: 4) {
                         if geometry.size.height >= 98 {
                             HStack {
-                                Swatch(color: color, size: 7, glow: 5)
                                 Spacer()
                                 if item.url != nil {
-                                    Image(systemName: item.kind == .folder ? "arrow.up.right" : "arrow.up.right.square")
-                                        .font(.system(size: 10)).foregroundStyle(Palette.isWebsite ? Palette.ink.opacity(0.7) : Palette.muted)
+                                    Image(systemName: item.kind == .folder ? "folder" : "doc")
+                                        .font(.system(size: 10)).foregroundStyle(Palette.ink.opacity(0.7))
                                 }
                             }
                             Spacer(minLength: 0)
                         }
-                        Text(item.name).font(.system(size: geometry.size.width < 140 ? 11 : 13, weight: .semibold))
+                        Text(item.name).font(.switzer(size: geometry.size.width < 140 ? 11 : 13, weight: .semibold))
                             .lineLimit(1).truncationMode(.middle)
                         if geometry.size.width >= 140 && geometry.size.height >= 100 {
                             Text("\(bytes(item.allocatedBytes)) · \(storageShare(item.allocatedBytes, of: total))")
-                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.ink.opacity(0.8))
+                                .font(.smallText).monospacedDigit().foregroundStyle(Palette.ink.opacity(0.8))
                                 .lineLimit(1)
                         }
                     }
@@ -473,7 +500,7 @@ private struct StorageMapLegend: View {
             if item.url != nil {
                 Button { activate(item) } label: { content }
                     .buttonStyle(.plain)
-                    .modifier(FocusHalo(kind: .rounded(9)))
+                    .modifier(FocusHalo(kind: .rounded(PageMetrics.controlRadius)))
                     .onHover { hovering = $0 }
                     .animation(reduceMotion ? nil : Motion.hover, value: hovering)
                     .accessibilityLabel(mapDescription(item, total: total))
@@ -487,27 +514,21 @@ private struct StorageMapLegend: View {
 
     private var content: some View {
         HStack(spacing: 8) {
-            Swatch(color: color, size: 7, glow: 4, glowOpacity: 0.65)
-            Text(item.name).font(.system(size: 11.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(item.name).font(.switzer(size: 11.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
-            Text(bytes(item.allocatedBytes)).font(.system(size: 11, weight: .medium, design: .monospaced))
-            Text(storageShare(item.allocatedBytes, of: total)).font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
+            Text(bytes(item.allocatedBytes)).font(.smallLabel).monospacedDigit()
+            Text(storageShare(item.allocatedBytes, of: total)).font(.switzer(size: 10)).monospacedDigit().foregroundStyle(Palette.muted)
             if item.url != nil {
-                Image(systemName: item.kind == .folder ? "arrow.up.right" : "arrow.up.right.square")
+                Image(systemName: item.kind == .folder ? "folder" : "doc")
                     .font(.system(size: 9)).foregroundStyle(Palette.muted)
             }
         }
-        .padding(.horizontal, 9).padding(.vertical, 9)
+        .padding(.horizontal, 10).padding(.vertical, 8)
         .background {
-            let shape = RoundedRectangle(cornerRadius: Palette.isWebsite ? 7 : 9, style: .continuous)
-            if Palette.isWebsite {
-                shape.fill(Palette.elevated.opacity(hovering ? 1 : 0.55))
-                    .overlay { shape.strokeBorder(hovering ? color.opacity(0.7) : Palette.line, lineWidth: 1) }
-            } else {
-                shape.fill(Color.white.opacity(hovering ? 0.08 : 0.03))
-            }
+            RoundedRectangle(cornerRadius: PageMetrics.controlRadius, style: .continuous).fill(hovering ? Palette.hover : .clear)
         }
-        .contentShape(RoundedRectangle(cornerRadius: 9))
+        .contentShape(RoundedRectangle(cornerRadius: PageMetrics.controlRadius, style: .continuous))
     }
 }
 
@@ -558,7 +579,7 @@ private struct CategoryBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let visible = StorageCategory.allCases.filter { (result.categories[$0] ?? 0) > 0 }
-        let gap: CGFloat = Palette.isWebsite ? 2 : 3
+        let gap: CGFloat = 2
         GeometryReader { geometry in
             let width = max(0, geometry.size.width - CGFloat(max(0, visible.count - 1)) * gap)
             HStack(spacing: gap) {
@@ -566,22 +587,34 @@ private struct CategoryBar: View {
                     let size = result.categories[category] ?? 0
                     let color = Palette.category(category)
                     let segment = width * CGFloat(size) / CGFloat(max(1, result.allocatedBytes)) * (shown ? 1 : 0)
-                    if Palette.isWebsite {
-                        // Flat, square-ended blocks, like a printed stacked bar.
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(color).frame(width: segment)
-                    } else {
-                        Capsule().fill(LinearGradient(colors: [color, color.opacity(0.7)], startPoint: .top, endPoint: .bottom))
-                            .frame(width: segment)
-                            .shadow(color: color.opacity(0.55), radius: 6)
-                    }
+                    // Flat, square-ended blocks, like a printed stacked bar.
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(color).frame(width: segment)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(height: Palette.isWebsite ? 12 : 14)
+        .frame(height: 8)
         .background {
-            if Palette.isWebsite { FlatTrack(radius: 2) }
-            else { Capsule().fill(Color.black.opacity(0.25)).overlay(Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 1)) }
+            FlatTrack(radius: 2)
         }
         .onAppear { if reduceMotion { shown = true } else { withAnimation(.spring(response: 1, dampingFraction: 0.85).delay(0.1)) { shown = true } } }
+    }
+}
+
+private struct StorageScanProgressView: View {
+    @ObservedObject var progress: ScanProgressModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ScanPulse()
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Looking through your files…").font(.rowTitle)
+                if let current = progress.storage {
+                    Text("\(current.files.formatted()) files · \(bytes(current.allocatedBytes)) on disk · \(current.currentFolder)")
+                        .font(.smallText).foregroundStyle(Palette.muted).lineLimit(1)
+                } else {
+                    Text("Preparing the scan. You can cancel at any time.").font(.smallText).foregroundStyle(Palette.muted)
+                }
+            }
+        }
     }
 }

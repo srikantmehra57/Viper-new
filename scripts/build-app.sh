@@ -5,20 +5,28 @@ cd "$(dirname "$0")/.."
 configuration="${1:-release}"
 skip_build=""
 distribution=""
+smoke_test=""
+preview=""
 if [[ "$configuration" != "debug" && "$configuration" != "release" ]]; then
-    echo "Usage: bash scripts/build-app.sh [debug|release] [--skip-build] [--distribution]" >&2
+    echo "Usage: bash scripts/build-app.sh [debug|release] [--skip-build] [--distribution|--smoke-test|--preview]" >&2
     exit 2
 fi
 for arg in "${@:2}"; do
     case "$arg" in
         --skip-build) skip_build=1 ;;
+        --smoke-test) smoke_test=1 ;;
+        --preview) preview=1 ;;
         --distribution) distribution=1 ;;
         *)
-            echo "Usage: bash scripts/build-app.sh [debug|release] [--skip-build] [--distribution]" >&2
+            echo "Usage: bash scripts/build-app.sh [debug|release] [--skip-build] [--distribution|--smoke-test|--preview]" >&2
             exit 2
             ;;
     esac
 done
+if [[ -n "$preview" && ( -n "$distribution" || -n "$smoke_test" ) ]] || [[ -n "$smoke_test" && -n "$distribution" ]]; then
+    echo "Choose one of --preview, --smoke-test or --distribution." >&2
+    exit 2
+fi
 build_args=(-c "$configuration")
 if [[ -n "$distribution" ]]; then
     if [[ "$configuration" != "release" ]]; then
@@ -31,6 +39,7 @@ if [[ -n "$distribution" ]]; then
     fi
     build_args+=(--arch arm64 --arch x86_64)
 fi
+bash scripts/prepare-fonts.sh
 if [[ -z "$skip_build" ]]; then
     swift build "${build_args[@]}"
 fi
@@ -43,8 +52,18 @@ fi
 swift scripts/make-icon.swift
 iconutil -c icns .build/Viper.iconset -o .build/Viper.icns
 bundle="dist/Viper.app"
+if [[ -n "$smoke_test" ]]; then
+    scratch="$(mktemp -d .build/package-check.XXXXXX)"
+    trap 'rm -r "$scratch"' EXIT
+    bundle="$scratch/Viper.app"
+elif [[ -n "$preview" ]]; then
+    mkdir -p dist
+    bundle="$(mktemp -d dist/Preview.XXXXXX)/Viper.app"
+fi
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$binary" "$bundle/Contents/MacOS/Viper"
+mkdir -p "$bundle/Contents/Resources/Fonts"
+cp Sources/Viper/Fonts/{Switzer-*.otf,FFL.txt} "$bundle/Contents/Resources/Fonts/"
 cp .build/Viper.icns "$bundle/Contents/Resources/Viper.icns"
 rm -rf "$bundle/Contents/Resources/CatalogIcons"
 cp -R Resources/CatalogIcons "$bundle/Contents/Resources/CatalogIcons"
@@ -56,14 +75,23 @@ if [[ -n "$distribution" ]]; then
         exit 1
     fi
     codesign --force --deep --options runtime --timestamp --sign "$VIPER_SIGN_IDENTITY" "$bundle"
-    codesign --verify --deep --strict --verbose=2 "$bundle"
+else
+    codesign --force --sign - "$bundle"
+fi
+bash scripts/verify-app.sh "$bundle"
+if [[ -n "$smoke_test" ]]; then
+    echo "Verified the $configuration app bundle and local signature."
+    exit 0
+elif [[ -n "$preview" ]]; then
+    echo "Created local preview at $PWD/$bundle"
+    exit 0
+fi
+if [[ -n "$distribution" ]]; then
     archive="dist/Viper-notarization.zip"
     ditto -c -k --keepParent "$bundle" "$archive"
     xcrun notarytool submit "$archive" --keychain-profile "$VIPER_NOTARY_PROFILE" --wait
     xcrun stapler staple "$bundle"
     xcrun stapler validate "$bundle"
-else
-    codesign --force --sign - "$bundle"
 fi
 # Rebuilding in place can leave the Dock showing a cached placeholder icon; refresh the registration.
 touch "$bundle"

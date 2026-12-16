@@ -22,7 +22,7 @@ public struct PackageUpgrade: Hashable, Sendable {
             runtime = .init(manager: .npm, executable: executable)
             // npm installs the exact reviewed version only.
             guard update.available.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?(\\+[A-Za-z0-9.-]+)?$", options: .regularExpression) != nil else { return nil }
-        case .appStore:
+        case .appStore, .appUpdater:
             return nil
         }
         guard PackageRequest.isValidName(update.package, manager: runtime.manager) else { return nil }
@@ -36,7 +36,7 @@ public struct PackageUpgrade: Hashable, Sendable {
         switch kind {
         case .formula: return ["upgrade", "--formula", package]
         case .cask: return ["upgrade", "--cask", package]
-        case .npm: return ["install", "--global", package + "@" + toVersion]
+        case .npm: return ["install", "--global", package + "@" + toVersion] + PackageRegistry.arguments(for: registryURL)
         }
     }
     public var displayCommand: String { ([runtime.executable.path] + arguments).joined(separator: " ") }
@@ -62,29 +62,39 @@ extension PackageProvider {
         case failed(String)
     }
 
-    /// The installed version as the provider reports it now; nil if it can't be read or isn't installed.
-    public static func currentVersion(_ upgrade: PackageUpgrade) async -> String? {
+    /// Every installed version the provider reports now; nil if it can't be read or isn't installed.
+    /// Homebrew can keep an older version beside the one it just installed, so one package may list several.
+    public static func installedVersions(_ upgrade: PackageUpgrade) async -> [String]? {
         switch upgrade.kind {
         case .npm:
-            guard let output = try? await CommandRunner.run(upgrade.runtime.executable, arguments: ["ls", "--global", "--depth=0", "--json"]),
+            guard let registry = upgrade.registryURL, PackageRegistry.validated(registry) != nil,
+                  let output = try? await CommandRunner.run(upgrade.runtime.executable,
+                      arguments: ["ls", "--global", "--depth=0", "--json"] + PackageRegistry.arguments(for: registry)),
                   [0, 1].contains(output.status), let packages = try? parseNpmList(output.data) else { return nil }
-            return packages[upgrade.package]
+            return packages[upgrade.package].map { [$0] }
         case .formula, .cask:
             guard let output = try? await CommandRunner.run(upgrade.runtime.executable, arguments: ["list", "--versions", upgrade.kind == .cask ? "--cask" : "--formula", upgrade.package]),
-                  output.status == 0 else { return nil }
-            return parseBrewList(output.data)[upgrade.package]
+                  output.status == 0, let versions = parseBrewVersions(output.data)[upgrade.package], !versions.isEmpty else { return nil }
+            return versions
         }
     }
 
     /// Rechecks the installed version, runs the upgrade, then verifies the new version.
-    public static func upgrade(_ upgrade: PackageUpgrade, progress: ProgressHandler? = nil) async -> (outcome: UpgradeOutcome, log: String) {
+    public static func upgrade(_ upgrade: PackageUpgrade,
+                               progress: ProgressHandler? = nil,
+                               runningAppNames: @Sendable () async -> Set<String> = { [] }) async -> (outcome: UpgradeOutcome, log: String) {
         let tracker = ProgressTracker(progress, start: .init(phase: .preparing, detail: "Rechecking the installed and reviewed versions…"))
-        guard let before = await currentVersion(upgrade) else {
+        if upgrade.kind == .npm {
+            guard let registry = upgrade.registryURL, PackageRegistry.validated(registry) != nil else {
+                return (.skipped("This npm update has no valid reviewed registry. Check for updates again before changing anything."), "")
+            }
+        }
+        guard let before = await installedVersions(upgrade) else {
             return (.skipped("It no longer appears installed, or its package manager couldn’t be read. Check for updates again."), "")
         }
-        if before == upgrade.toVersion { return (.alreadyCurrent(before), "") }
-        guard versionMatches(before, upgrade.fromVersion) else {
-            return (.skipped("Version \(before) is installed now, not \(upgrade.fromVersion). Check for updates again."), "")
+        if before.contains(upgrade.toVersion) { return (.alreadyCurrent(upgrade.toVersion), "") }
+        guard before.contains(where: { versionMatches($0, upgrade.fromVersion) }) else {
+            return (.skipped("Version \(before.joined(separator: ", ")) is installed now, not \(upgrade.fromVersion). Check for updates again."), "")
         }
         // Re-read the provider's metadata so the reviewed version is still what the provider would install.
         let method: InstallMethod = upgrade.kind == .npm ? .npm : (upgrade.kind == .cask ? .homebrewCask : .homebrewFormula)
@@ -102,6 +112,16 @@ extension PackageProvider {
         guard metadata.registryURL == upgrade.registryURL else {
             return (.skipped("The package registry changed since this update was reviewed. Check for updates again before installing from a different source."), "")
         }
+        if upgrade.kind == .cask {
+            let prefix = upgrade.runtime.executable.deletingLastPathComponent().deletingLastPathComponent()
+            let appNames = Set(metadata.appNames).union(UninstallPlanner.homebrewAppNames(for: upgrade.package, prefixes: [prefix]))
+            if !appNames.isEmpty {
+                let running = await runningAppNames()
+                if let displayName = Self.runningAppDisplayName(among: appNames, runningAppNames: running) {
+                    return (.skipped("\(displayName) is running. Quit it before updating so Homebrew doesn’t replace an open app."), "")
+                }
+            }
+        }
         let output: CommandOutput
         do {
             tracker.set(.init(phase: .preparing, detail: "Starting \(upgrade.runtime.manager.rawValue)…"))
@@ -118,17 +138,27 @@ extension PackageProvider {
         }
         let log = logTail(output)
         tracker.verifying()
-        let after = await currentVersion(upgrade)
+        let after = await installedVersions(upgrade)
         // Only the exact reviewed version, after a successful command, is an update. Anything else is reported honestly.
-        if output.status == 0, let after, after == upgrade.toVersion { return (.updated(after), log) }
-        if let after, after == before { return (.failed(failureSummary(log).replacingOccurrences(of: "installation", with: "update")), log) }
-        let state = after.map { "version \($0) is installed now" } ?? "the installed version couldn’t be confirmed"
+        // An older version left beside the reviewed one does not make the update a failure.
+        if output.status == 0, let after, after.contains(upgrade.toVersion) { return (.updated(upgrade.toVersion), log) }
+        if let after, Set(after) == Set(before) { return (.failed(failureSummary(log).replacingOccurrences(of: "installation", with: "update")), log) }
+        let state = after.map { "version \($0.joined(separator: ", ")) is installed now" } ?? "the installed version couldn’t be confirmed"
         return (.failed("The update didn’t reach the reviewed version: \(state). Check for updates again before retrying."), log)
     }
 
     /// Homebrew may list several installed versions for one package.
     static func versionMatches(_ current: String, _ reviewed: String) -> Bool {
         current == reviewed || reviewed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.contains(current)
+    }
+
+    /// Returns a display app name if any declared `.app` bundle filename matches a running application.
+    public static func runningAppDisplayName(among appNames: some Sequence<String>, runningAppNames: Set<String>) -> String? {
+        guard !runningAppNames.isEmpty else { return nil }
+        guard let activeApp = appNames.sorted().first(where: { candidate in
+            runningAppNames.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+        }) else { return nil }
+        return activeApp.hasSuffix(".app") ? String(activeApp.dropLast(4)) : activeApp
     }
 }
 

@@ -36,7 +36,7 @@ extension AppModel {
     }
 
     private var runningApplications: (identifiers: Set<String>, names: Set<String>, displayNames: [String: String]) {
-        let running = NSWorkspace.shared.runningApplications
+        let running = AppEnvironment.current.runningApplications()
         var aliases = Set<String>()
         var displayNames: [String: String] = [:]
         for app in running {
@@ -53,31 +53,53 @@ extension AppModel {
         return (Set(running.compactMap(\.bundleIdentifier) + [Bundle.main.bundleIdentifier].compactMap { $0 }), aliases, displayNames)
     }
 
-    /// Launch Services knows apps on every mounted volume. Apps sitting in the Trash don't count.
-    nonisolated static func appExists(_ identifier: String) -> Bool {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return false }
-        return !url.path.contains("/.Trash/")
-    }
-
     // MARK: Scanning
 
-    func scanCleanup(_ target: CleanupTarget) {
-        guard target != .storage, !cleanupState(target).loading, !cleanupState(target).working else { return }
+    func scanCleanup(_ target: CleanupTarget, macScanToken: UUID? = nil) {
+        let check: MacScanCheck? = target == .junk ? .junk : (target == .leftovers ? .leftovers : nil)
+        let scanKind: OperationKind? = target == .junk ? .junkScan : (target == .leftovers ? .leftoverScan : nil)
+        guard target != .storage, let scanKind else {
+            if let check {
+                settleMacScan(check, token: macScanToken, .failed("\(check.title) cannot be scanned."))
+            }
+            return
+        }
+        if let blocker = operations.blocker(for: scanKind) {
+            if let check {
+                settleMacScan(check, token: macScanToken, .failed("Wait for \(blocker.activityName) to finish, then retry this check."))
+            } else {
+                notice = "Wait for \(blocker.activityName) to finish first."
+            }
+            return
+        }
+        guard !cleanupState(target).loading, !cleanupState(target).working, startOperation(scanKind) else {
+            if let check {
+                settleMacScan(check, token: macScanToken, .failed("\(check.title) is already being scanned."))
+            }
+            return
+        }
         updateCleanup(target) { $0 = CleanupState(loading: true) }
         let running = runningApplications
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let environment = AppEnvironment.current
+        let home = environment.homeDirectory
         cleanupTasks[target] = Task {
+            defer {
+                updateCleanup(target) { $0.loading = false }
+                cleanupTasks[target] = nil
+                endOperation(scanKind)
+            }
             do {
-                let scanning = Task.detached(priority: .utility) { () throws -> CleanupReport in
+                let scanning = Task.detached(priority: .utility) { () async throws -> CleanupReport in
                     switch target {
                     case .junk:
-                        return try JunkScanner.scan(.init(home: home, runningIdentifiers: running.identifiers, runningNames: running.names, displayNames: running.displayNames))
+                        return try await environment.scanJunk(.init(home: home, temporaryDirectory: environment.temporaryDirectory,
+                                                                     runningIdentifiers: running.identifiers, runningNames: running.names, displayNames: running.displayNames))
                     default:
-                        let inventory = try AppInventory.read()
+                        let inventory = try environment.readApplications()
                         let installed = Set(inventory.applications.compactMap(\.bundleIdentifier)).union(running.identifiers)
-                        return try LeftoverScanner.scan(library: home.appendingPathComponent("Library"), installedIdentifiers: installed,
-                                                        installedApplicationGroups: Set(inventory.applications.flatMap(\.applicationGroups)),
-                                                        inventoryIncomplete: !inventory.unavailableFolders.isEmpty, isKnownApp: Self.appExists)
+                        return try await environment.scanLeftovers(home.appendingPathComponent("Library"), installed,
+                                                                   Set(inventory.applications.flatMap(\.applicationGroups)),
+                                                                   !inventory.unavailableFolders.isEmpty, inventory.unavailableFolders, environment.isKnownApplication)
                     }
                 }
                 let report = try await withTaskCancellationHandler { try await scanning.value } onCancel: { scanning.cancel() }
@@ -85,13 +107,17 @@ extension AppModel {
                     $0.report = report
                     $0.selection = settings.preselectRebuildableItems ? Set(report.items.filter(\.selectedByDefault).map(\.id)) : []
                 }
+                if let check {
+                    let slice = MacScanConsolidator.cleanupSlice(report)
+                    settleMacScan(check, token: macScanToken, .finished, junk: target == .junk ? slice : nil, leftovers: target == .leftovers ? slice : nil)
+                }
             } catch is CancellationError {
                 updateCleanup(target) { $0.message = "Scan cancelled. Nothing was changed." }
+                if let check { settleMacScan(check, token: macScanToken, .cancelled("\(check.title) scan cancelled. Nothing was changed.")) }
             } catch {
                 updateCleanup(target) { $0.message = "The scan couldn’t finish. Check that Viper can read your Library folder." }
+                if let check { settleMacScan(check, token: macScanToken, .failed("The \(check.title.lowercased()) scan couldn’t finish. Check that Viper can read your Library folder.")) }
             }
-            updateCleanup(target) { $0.loading = false }
-            cleanupTasks[target] = nil
         }
     }
 
@@ -113,48 +139,66 @@ extension AppModel {
 
     // MARK: Cleaning
 
+    /// One candidate list for both the confirmation and the operation, including selected
+    /// old-only files that do not appear in the largest-file section.
+    func selectedStorageCleanupFiles(for scan: ScanResult) -> [StorageFile] {
+        let kept = Set(settings.keptFiles)
+        return scan.cleanupCandidates.filter { storageSelection.contains($0.id) && !kept.contains($0.id) }
+    }
+
     /// Moves the reviewed selection to the Trash. Ownership, running apps, location, and file identity are rechecked first.
-    func cleanSelected(_ target: CleanupTarget) {
+    @discardableResult
+    func cleanSelected(_ target: CleanupTarget) -> Bool {
         guard settings.allowReviewedChanges else {
-            notice = "Viper is in read-only safety mode. Enable reviewed changes in Settings before moving files to the Trash."
-            return
+            notice = "Viper is only looking right now (read-only). Turn on “Allow cleaning and updates” in Settings before moving files to the Trash."
+            return false
         }
-        guard !refuseUntilJournalReviewed() else { return }
-        guard !packageOperationBusy else {
-            notice = "Wait for the current install, update check, catalog check, or removal to finish first."
-            return
+        guard !refuseUntilJournalReviewed() else { return false }
+        if let blocker = operations.blocker(for: .cleanup) {
+            notice = "Wait for \(blocker.activityName) to finish first."
+            return false
         }
         let items: [RemovalItem]
+        let environment = AppEnvironment.current
         if target == .storage {
-            guard let scan else { return }
-            items = scan.largestFiles.filter { storageSelection.contains($0.id) }.compactMap { StorageCleanup.item(for: $0) }
-            let changed = storageSelection.count - items.count
+            guard let scan, StorageScanner.canonicalPath(of: scan.root) == StorageScanner.canonicalPath(of: selectedFolder) else {
+                notice = "This storage review belongs to another folder. Scan the current folder before cleaning."
+                return false
+            }
+            let kept = Set(settings.keptFiles)
+            storageSelection.subtract(kept)
+            let beforeCount = storageSelection.count
+            items = selectedStorageCleanupFiles(for: scan).compactMap { StorageCleanup.item(for: $0, home: environment.homeDirectory) }
+            let validIDs = Set(items.map(\.id))
+            storageSelection.formIntersection(validIDs)
+            let changed = beforeCount - items.count
             storageCleanup = CleanupState(report: CleanupReport(items: items, kept: [], locations: [scan.root.path], unavailable: [], completedAt: Date()),
-                                          selection: Set(items.map(\.id)))
+                                          selection: validIDs)
             if changed > 0 { notice = "\(changed) file\(changed == 1 ? "" : "s") changed since the scan or can’t be removed here, so \(changed == 1 ? "it was" : "they were") left alone." }
         } else {
             items = cleanupState(target).selectedItems
         }
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else { return false }
         let recorder: RemovalTransactionRecorder
         do {
             recorder = try RemovalTransactionRecorder(name: target.rawValue + " cleanup", items: items, url: AppPaths.removalTransactions)
         } catch let error as JournalStore.Unreadable {
             settings.preservedJournals.insert(error.preservedAt.path)
             notice = error.localizedDescription
-            return
+            return false
         } catch {
             notice = "Viper couldn’t create its recovery journal, so no files were changed. Check that its Application Support folder is writable."
-            return
+            return false
         }
-        cleaning = true
+        startOperation(.cleanup)
         updateCleanup(target) {
             $0.working = true
             $0.progress = "Checking each item again…"
             $0.outcomes = []
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let temporary = FileManager.default.temporaryDirectory
+        let running = runningApplications
+        let home = environment.homeDirectory
+        let temporary = environment.temporaryDirectory
         let mayContinue: @Sendable () async -> Bool = { [weak self] in await self?.reviewedChangesAreAllowed() ?? false }
         let progress: @Sendable (String) async -> Void = { [weak self] text in await self?.setCleanupProgress(target, text) }
         let record: UninstallExecutor.OutcomeRecorder = { outcome in
@@ -163,14 +207,15 @@ extension AppModel {
         }
         Task {
             let outcomes = await Task.detached(priority: .userInitiated) { () -> [RemovalOutcome] in
+                let inventory = target == .leftovers ? (try? environment.readApplications()) : nil
+                let openFiles = target == .junk ? OpenFiles.captureSnapshot() : nil
                 return await CleanupExecutor.trash(items, isAllowed: { item in
-                    let running = await MainActor.run { [weak self] in self?.runningApplications }
-                    guard let running else { return "Viper could not verify which apps are open, so it left this item alone." }
-                    let applications = target == .leftovers ? ((try? AppInventory.read().applications) ?? []) : []
-                    let installed = Set(applications.compactMap(\.bundleIdentifier)).union(running.identifiers)
-                    let groups = Set(applications.flatMap(\.applicationGroups))
-                    return Self.cleanupBlocker(item, target: target, home: home, temporary: temporary, running: running, installed: installed, installedGroups: groups)
-                }, mayContinue: mayContinue, record: record, progress: progress)
+                    if target == .leftovers {
+                        return LeftoverScanner.revalidationBlocker(item, library: home.appendingPathComponent("Library"),
+                            inventory: inventory, runningIdentifiers: running.identifiers, isKnownApp: environment.isKnownApplication)
+                    }
+                    return Self.cleanupBlocker(item, target: target, home: home, temporary: temporary, running: running, openFiles: openFiles)
+                }, mayContinue: mayContinue, trash: environment.trash, record: record, progress: progress)
             }.value
             updateCleanup(target) {
                 $0.outcomes = outcomes
@@ -182,43 +227,51 @@ extension AppModel {
                 guard outcomes.count == items.count else {
                     throw CocoaError(.fileWriteUnknown)
                 }
-                try await recorder.complete()
-                try RemovalJournal.append(.init(name: target.rawValue + " cleanup", outcomes: outcomes), to: AppPaths.removalJournal)
+                try await recorder.complete(history: AppPaths.removalJournal)
             } catch let error as JournalStore.Unreadable {
                 settings.preservedJournals.insert(error.preservedAt.path)
                 notice = error.localizedDescription
             } catch {
                 notice = "The operation stopped safely, but its recovery journal could not be finalized. Review the Trash and the removal history before trying again."
             }
+            activityRevision += 1
             if target == .storage {
                 let removed = Set(outcomes.filter { $0.result.succeeded }.map(\.id))
                 storageSelection.subtract(removed)
             }
-            cleaning = false
             refreshCapacity()
-            settleMaintenance()
+            endOperation(.cleanup)
         }
+        return true
     }
 
     nonisolated private static func cleanupBlocker(_ item: RemovalItem, target: CleanupTarget, home: URL, temporary: URL,
-                                                   running: (identifiers: Set<String>, names: Set<String>, displayNames: [String: String]), installed: Set<String>,
-                                                   installedGroups: Set<String>) -> String? {
+                                                   running: (identifiers: Set<String>, names: Set<String>, displayNames: [String: String]),
+                                                   openFiles: OpenFiles.Snapshot? = nil) -> String? {
         let outside = "This location isn’t one Viper cleans."
         switch target {
         case .junk:
             guard JunkScanner.allowedParents(home: home, temporaryDirectory: temporary).contains(item.parentPath) else { return outside }
+            let library = home.appendingPathComponent("Library")
+            let googleCaches = library.appendingPathComponent("Caches/Google").resolvingSymlinksInPath().standardizedFileURL.path
+            if item.parentPath == googleCaches, !item.url.lastPathComponent.hasPrefix("AndroidStudio") { return outside }
             if let owner = JunkScanner.runningOwner(name: item.url.lastPathComponent, identifiers: running.identifiers, names: running.names, displayNames: running.displayNames) {
                 return "\(owner) is open and uses this. Quit it and scan again."
             }
-            if OpenFiles.isInUse(item.url) { return "An open app is using this. Quit it and scan again." }
-            if item.parentPath.hasSuffix("/DerivedData"), running.identifiers.contains("com.apple.dt.Xcode") { return "Xcode is open now. Quit it and scan again." }
-        case .leftovers:
-            guard LeftoverScanner.isAllowed(item, library: home.appendingPathComponent("Library")) else { return outside }
-            let (base, grouped) = UninstallPlanner.identifierBase(item.url.lastPathComponent)
-            guard LeftoverScanner.isCandidate(base, installedIdentifiers: installed), !LeftoverScanner.prefixes(of: base).contains(where: appExists),
-                  !(grouped && installedGroups.contains(item.url.lastPathComponent.lowercased())) else {
-                return "An app that uses this is installed now, so it was kept."
+            if openFiles?.isInUse(item.url) ?? OpenFiles.isInUse(item.url) { return "An open app is using this. Quit it and scan again." }
+            let xcodeRunning = running.identifiers.contains("com.apple.dt.Xcode")
+            let simulatorRunning = running.identifiers.contains("com.apple.iphonesimulator")
+            let derivedData = library.appendingPathComponent("Developer/Xcode/DerivedData").resolvingSymlinksInPath().standardizedFileURL.path
+            if item.parentPath == derivedData, xcodeRunning { return "Xcode is open now. Quit it and scan again." }
+            let simCaches = library.appendingPathComponent("Developer/CoreSimulator/Caches").resolvingSymlinksInPath().standardizedFileURL.path
+            let deviceSupport = ["iOS DeviceSupport", "watchOS DeviceSupport", "macOS DeviceSupport"].map {
+                library.appendingPathComponent("Developer/Xcode/\($0)").resolvingSymlinksInPath().standardizedFileURL.path
             }
+            if (item.parentPath == simCaches || deviceSupport.contains(item.parentPath)), xcodeRunning || simulatorRunning {
+                return "\(xcodeRunning ? "Xcode" : "Simulator") is open now. Quit it and scan again."
+            }
+        case .leftovers:
+            return "App ownership must be checked before cleaning leftovers."
         case .storage:
             if let reason = StorageCleanup.blockedReason(item.url, home: home) { return reason }
         }
@@ -229,24 +282,40 @@ extension AppModel {
 
     func putBackCleanup(_ target: CleanupTarget) {
         guard settings.allowReviewedChanges else {
-            notice = "Viper is in read-only safety mode. Enable reviewed changes in Settings before restoring files from the Trash."
+            notice = "Viper is only looking right now (read-only). Turn on “Allow cleaning and updates” in Settings before restoring files from the Trash."
             return
         }
-        guard !maintenanceBusy, !installing else {
+        guard !cleanupState(target).working else { return }
+        guard operations.blocker(for: .restore) == nil else {
             notice = "Wait for the current change to finish before putting files back."
             return
         }
         guard !refuseUntilJournalReviewed() else { return }
-        let restored = UninstallExecutor.restore(cleanupState(target).outcomes)
-        updateCleanup(target) { $0.outcomes = restored }
-        let missed = restored.filter { if case .removed(_?) = $0.result { return !$0.restored } else { return false } }
-        do { try RemovalJournal.append(.init(name: target.rawValue + " (put back)", outcomes: restored.filter(\.restored)), to: AppPaths.removalJournal) }
-        catch let error as JournalStore.Unreadable {
-            settings.preservedJournals.insert(error.preservedAt.path)
-            notice = error.localizedDescription
-        } catch { notice = "Files were put back, but Viper couldn’t update its removal history. Review the original locations before making another change." }
-        if !missed.isEmpty { notice = "\(missed.count) item\(missed.count == 1 ? "" : "s") couldn’t be put back. The Trash copy may be gone, or something now exists at the original location." }
-        refreshCapacity()
+        guard startOperation(.restore) else { return }
+        let outcomes = cleanupState(target).outcomes
+        updateCleanup(target) {
+            $0.working = true
+            $0.progress = "Putting files back…"
+        }
+        Task {
+            defer { endOperation(.restore) }
+            let restored = await Task.detached(priority: .userInitiated) {
+                UninstallExecutor.restore(outcomes)
+            }.value
+            updateCleanup(target) {
+                $0.outcomes = restored
+                $0.working = false
+            }
+            let missed = restored.filter { if case .removed(_?) = $0.result { return !$0.restored } else { return false } }
+            do { try RemovalJournal.append(.init(name: target.rawValue + " (put back)", outcomes: restored.filter(\.restored)), to: AppPaths.removalJournal) }
+            catch let error as JournalStore.Unreadable {
+                settings.preservedJournals.insert(error.preservedAt.path)
+                notice = error.localizedDescription
+            } catch { notice = "Files were put back, but Viper couldn’t update its removal history. Review the original locations before making another change." }
+            activityRevision += 1
+            if !missed.isEmpty { notice = "\(missed.count) item\(missed.count == 1 ? "" : "s") couldn’t be put back. The Trash copy may be gone, or something now exists at the original location." }
+            refreshCapacity()
+        }
     }
 
     func dismissCleanupResult(_ target: CleanupTarget) {

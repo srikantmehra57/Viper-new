@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import ViperCore
 
-enum UninstallerFilter: String, CaseIterable { case all = "All", apps = "Apps", tools = "Command-line tools" }
+enum UninstallerFilter: String, CaseIterable { case all = "All", apps = "Apps", tools = "Tools" }
 
 private enum UninstallerItem: Identifiable {
     case app(InstalledApplication)
@@ -27,11 +27,14 @@ struct UninstallerView: View {
     @State private var showSystem = false
     @State private var showDependencies = false
     @State private var filter: UninstallerFilter = .all
+    @State private var sort: AppInventoryOrder.Sort = .name
     private var applications: [InstalledApplication] {
         guard filter != .tools else { return [] }
-        return (model.inventory?.applications ?? []).filter {
-            (showSystem || !$0.isSystem) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || ($0.bundleIdentifier?.localizedCaseInsensitiveContains(search) ?? false))
+        let visible = (model.inventory?.applications ?? []).filter { app in
+            (showSystem || !app.isSystem)
+                && (search.isEmpty || app.name.localizedCaseInsensitiveContains(search) || (app.bundleIdentifier?.localizedCaseInsensitiveContains(search) ?? false))
         }
+        return AppInventoryOrder.sorted(visible, by: sort) { model.appFacts($0) }
     }
     private var tools: [CommandLinePackage] {
         guard filter != .apps else { return [] }
@@ -41,52 +44,82 @@ struct UninstallerView: View {
         }
     }
     private var items: [UninstallerItem] {
-        (applications.map(UninstallerItem.app) + tools.map(UninstallerItem.tool)).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let apps = applications.map(UninstallerItem.app)
+        let sortedTools = tools.map(UninstallerItem.tool).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return sort == .name ? (apps + sortedTools).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : apps + sortedTools
     }
     var body: some View {
-        PageHeading("Uninstaller", subtitle: "Files go to the Trash; packages go through their package manager.") {
+        PageHeading("Uninstaller", subtitle: "Remove apps completely, along with the files they leave behind.") {
+            if filter != .tools {
+                if model.appSizeTask != nil {
+                    Button("Cancel sizes") { model.cancelAppSizeMeasurement() }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                        .accessibilityIdentifier("uninstaller.cancelSizes")
+                } else {
+                    Button { model.measureAppSizes() } label: { Label("Measure sizes", systemImage: "ruler") }
+                        .buttonStyle(ViperButtonStyle(.secondary, compact: true))
+                        .disabled(model.inventory?.applications.isEmpty != false)
+                        .help("Measures each app bundle. Files an app keeps elsewhere are counted when you review it.")
+                        .accessibilityIdentifier("uninstaller.measureSizes")
+                }
+            }
             Button { model.loadApplications() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                .buttonStyle(GlowButtonStyle(.secondary)).disabled(model.inventoryLoading || model.commandLineLoading)
+                .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(model.inventoryLoading || model.commandLineLoading)
         }
-        Card {
+        PageToolbar {
             SearchField(placeholder: "Find an app or tool", text: $search)
-            FlowLayout(spacing: 8, lineSpacing: 8) {
-                ForEach(UninstallerFilter.allCases, id: \.self) { option in
-                    FilterChip(title: option.rawValue, selected: filter == option) { filter = option }
-                }
-                Toggle("Include macOS apps", isOn: $showSystem).toggleStyle(ViperCheckboxStyle()).font(.system(size: 12)).padding(.leading, 8)
-                Toggle("Include dependencies and bundled tools", isOn: $showDependencies).toggleStyle(ViperCheckboxStyle()).font(.system(size: 12))
+            SegmentedTabs(options: UninstallerFilter.allCases, title: \.rawValue, selection: $filter)
+            if filter != .tools {
+                ViperSelect(title: "Sort", selection: $sort, options: AppInventoryOrder.Sort.allCases.map { ($0.rawValue, $0) }).frame(width: 150)
+                    .accessibilityIdentifier("uninstaller.sort")
             }
-            if model.inventoryLoading && filter != .tools {
-                HStack(spacing: 10) { ScanPulse(color: Palette.lavender); Text("Reading application folders…").font(.system(size: 13)) }.padding(.vertical, 20)
-            } else if let message = model.inventoryMessage, filter != .tools {
-                InfoLine(text: message)
+            OptionsMenu(title: "Show") {
+                Toggle("macOS apps", isOn: $showSystem).disabled(filter == .tools)
+                Toggle("Dependencies and bundled tools", isOn: $showDependencies).disabled(filter == .apps)
             }
-            if filter != .apps {
-                if model.commandLineLoading {
-                    HStack(spacing: 10) { ScanPulse(color: Palette.blue); Text("Reading Homebrew and npm packages…").font(.system(size: 13)) }.padding(.vertical, 8)
-                } else if let message = model.commandLineMessage {
-                    InfoLine(text: message)
-                }
+            .help("Show macOS apps or package dependencies")
+        }
+        if model.inventoryLoading && filter != .tools {
+            loadingLine("Reading application folders…")
+        } else if let message = model.inventoryMessage, filter != .tools {
+            NoticeLine(text: message, color: Palette.blue)
+        }
+        if filter != .apps {
+            if model.commandLineLoading {
+                loadingLine("Reading Homebrew and npm packages…")
+            } else if let message = model.commandLineMessage {
+                NoticeLine(text: message, color: Palette.blue)
             }
-            if !model.inventoryLoading && items.isEmpty && !(filter == .tools && model.commandLineLoading) {
-                EmptyPanel(framed: false, icon: "app.dashed", title: "Nothing matches.", detail: "Try another search or filter. Viper reads standard application folders plus Homebrew and global npm packages.")
-            } else if !items.isEmpty {
-                HStack {
-                    Eyebrow(text: "\(applications.count) APPS · \(tools.count) TOOLS")
-                    Spacer()
-                    Text("Select an item to review and uninstall").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                }
-                LazyVStack(spacing: 2) {
-                    ForEach(items) { item in
-                        switch item {
-                        case .app(let app): ApplicationRow(app: app) { model.beginUninstall(.app(app)) }
-                        case .tool(let tool): ToolRow(tool: tool) { model.beginUninstall(.tool(tool)) }
+        }
+        if items.isEmpty && !(filter != .tools && model.inventoryLoading) && !(filter != .apps && model.commandLineLoading) {
+            EmptyPanel(icon: "app.dashed", title: "Nothing matches", detail: "Try another search or filter. Viper reads standard application folders plus Homebrew and global npm packages.")
+        } else if !items.isEmpty {
+            let appItems = items.filter { if case .app = $0 { return true } else { return false } }
+            let toolItems = items.filter { if case .tool = $0 { return true } else { return false } }
+            if !appItems.isEmpty {
+                ListSection("Apps", detail: "\(applications.count)") {
+                    LazyVStack(spacing: 0) {
+                        ForEach(appItems) { item in
+                            if case .app(let app) = item {
+                                ApplicationRow(app: app, facts: model.appFacts(app)) { model.beginUninstall(.app(app)) }
+                            }
                         }
                     }
                 }
             }
-            if model.inventory != nil || model.commandLine != nil {
+            if !toolItems.isEmpty {
+                ListSection("Command-line tools", detail: "\(tools.count)") {
+                    LazyVStack(spacing: 0) {
+                        ForEach(toolItems) { item in
+                            if case .tool(let tool) = item {
+                                ToolRow(tool: tool) { model.beginUninstall(.tool(tool)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if model.inventory != nil || model.commandLine != nil {
+            VStack(alignment: .leading, spacing: 10) {
                 Disclosure("Where Viper looked") {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(model.inventory?.searchedFolders ?? [], id: \.self) { Text($0) }
@@ -97,17 +130,27 @@ struct UninstallerView: View {
                         if let unavailable = model.inventory?.unavailableFolders, !unavailable.isEmpty {
                             Text("Unavailable locations: \(unavailable.joined(separator: ", "))")
                         }
-                    }.font(.system(size: 11)).foregroundStyle(Palette.muted).padding(.top, 8)
-                }.font(.system(size: 12))
+                    }.font(.captionText).foregroundStyle(Palette.muted).padding(.top, 8)
+                }.font(.captionText)
+                Footnote(text: "Sizes cover the app bundle only. “Use unknown” doesn’t mean unused.")
             }
         }
-        .task {
-            if model.inventory == nil { model.loadApplications() }
-            else if model.commandLine == nil { model.loadCommandLineTools() }
+        Color.clear.frame(height: 0)
+            .task {
+                if model.inventory == nil { model.loadApplications() }
+                else if model.commandLine == nil { model.loadCommandLineTools() }
+            }
+            .sheet(item: Binding(get: { model.uninstallSession }, set: { if $0 == nil { model.closeUninstall() } })) { session in
+                UninstallSheet(session: session).environmentObject(model)
+            }
+    }
+
+    private func loadingLine(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            ScanPulse()
+            Text(text).font(.copy).foregroundStyle(Palette.muted)
         }
-        .sheet(item: Binding(get: { model.uninstallSession }, set: { if $0 == nil { model.closeUninstall() } })) { session in
-            UninstallSheet(session: session).environmentObject(model)
-        }
+        .padding(.vertical, 8)
     }
 }
 
@@ -115,63 +158,89 @@ private struct ToolRow: View {
     let tool: CommandLinePackage
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 13) {
+            HStack(spacing: 12) {
                 ToolIcon(size: 36)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tool.name).font(.system(size: 13, weight: .semibold))
-                    Text(tool.commands.isEmpty ? tool.sourceLabel : "\(tool.sourceLabel) · \(tool.commands.prefix(4).joined(separator: ", "))")
-                        .font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1)
-                }
-                Spacer()
-                if tool.isBundledWithRuntime { Tag(text: "WITH NODE.JS", color: Palette.yellow) }
-                else if tool.isDependency { Tag(text: "DEPENDENCY", color: Palette.yellow) }
-                Tag(text: "CLI", color: Palette.blue)
-                Text(tool.version).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted).lineLimit(1).frame(maxWidth: 140, alignment: .trailing)
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(hovering ? Palette.lavender : Palette.faint)
-                    .offset(x: hovering ? 3 : 0)
-            }.padding(.vertical, 10).padding(.horizontal, 10)
-                .rowHighlight(hovering: hovering)
-                .contentShape(Rectangle())
-                .animation(Motion.snappy, value: hovering)
-        }.buttonStyle(.plain).onHover { hovering = $0 }.accessibilityLabel("\(tool.name), \(tool.source.rawValue), version \(tool.version). Review and uninstall.")
+                RowText(title: tool.name, subtitle: tool.commands.isEmpty ? tool.sourceLabel : "\(tool.sourceLabel) · \(tool.commands.prefix(4).joined(separator: ", "))")
+                Spacer(minLength: 8)
+                if tool.isBundledWithRuntime { Tag(text: "With Node.js") }
+                else if tool.isDependency { Tag(text: "Dependency") }
+                RowValue(text: tool.version, muted: true).frame(maxWidth: 140, alignment: .trailing)
+                RowChevron(lit: hovering)
+            }
+            .listRow(hovering: hovering, inset: 60)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .accessibilityLabel("\(tool.name), \(tool.source.rawValue), version \(tool.version). Review and uninstall.")
     }
 }
 
 struct ToolIcon: View {
     let size: CGFloat
     var body: some View {
-        Image(systemName: "terminal").font(.system(size: size * 0.42, weight: .semibold))
-            .frame(width: size, height: size).glowTile(Palette.blue, radius: size * 0.26, glow: false)
+        RowGlyph(symbol: "terminal", size: size)
     }
 }
 
 private struct ApplicationRow: View {
     let app: InstalledApplication
+    let facts: AppInventoryOrder.Facts
     let action: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 13) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().frame(width: 36, height: 36)
-                    .shadow(color: .black.opacity(Palette.isWebsite ? 0 : 0.4), radius: Palette.isWebsite ? 0 : 4, y: Palette.isWebsite ? 0 : 2)
-                    .scaleEffect(hovering ? 1.08 : 1)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.name).font(.system(size: 13, weight: .semibold))
-                    Text(app.sourceLabel).font(.system(size: 10)).foregroundStyle(Palette.muted)
+            HStack(spacing: 12) {
+                AppIconView(path: app.url.path, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(app.name).font(.rowTitle).lineLimit(1)
+                        if app.isSystem { Tag(text: "macOS") }
+                    }
+                    Text(metaLine).font(.captionText).foregroundStyle(Palette.muted).lineLimit(1)
                 }
-                Spacer()
-                if app.isSystem { Tag(text: "PROTECTED", color: Palette.yellow) }
-                Text(app.version).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted).lineLimit(1).frame(maxWidth: 140, alignment: .trailing)
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(hovering ? Palette.lavender : Palette.faint)
-                    .offset(x: hovering ? 3 : 0)
-            }.padding(.vertical, 10).padding(.horizontal, 10)
-                .rowHighlight(hovering: hovering)
-                .contentShape(Rectangle())
-                .animation(Motion.snappy, value: hovering)
-        }.buttonStyle(.plain).onHover { hovering = $0 }.accessibilityLabel("\(app.name), version \(app.version). Review and uninstall.")
+                .help(displayPath(app.url))
+                Spacer(minLength: 8)
+                Text(app.version).font(.captionText).monospacedDigit().foregroundStyle(Palette.faint).lineLimit(1)
+                    .frame(maxWidth: 90, alignment: .trailing)
+                RowValue(text: sizeText, muted: !isMeasured).frame(minWidth: 72, alignment: .trailing)
+                RowChevron(lit: hovering)
+            }
+            .listRow(hovering: hovering, inset: 60)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
+        .accessibilityLabel("\(app.name), version \(app.version). \(displayPath(app.url)). \(useText). Review and uninstall.")
+        .accessibilityIdentifier("uninstaller.app.\(app.id)")
+    }
+
+    private var metaLine: String {
+        [useText, facts.source, facts.vendor.map { "Team \($0)" }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var useText: String {
+        switch facts.use {
+        case .unknown: return "Use unknown"
+        case .known(let date): return "Last used \(date.formatted(date: .abbreviated, time: .omitted))"
+        }
+    }
+
+    private var isMeasured: Bool {
+        if case .bytes = facts.size { return true }
+        return false
+    }
+
+    private var sizeText: String {
+        switch facts.size {
+        case .notMeasured: return "—"
+        case .unavailable: return "Unavailable"
+        case .bytes(let count): return bytes(count)
+        }
     }
 }

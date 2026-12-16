@@ -1,7 +1,10 @@
 import Foundation
 import Darwin
 
-public enum PackageManager: String, Codable, Sendable { case homebrew = "Homebrew", npm = "npm" }
+public enum PackageManager: String, Codable, Sendable, Identifiable {
+    case homebrew = "Homebrew", npm = "npm"
+    public var id: String { rawValue }
+}
 
 public struct PackageRuntime: Identifiable, Hashable, Codable, Sendable {
     public var id: String { executable.path }
@@ -9,6 +12,10 @@ public struct PackageRuntime: Identifiable, Hashable, Codable, Sendable {
     public let executable: URL
     public var location: String { executable.deletingLastPathComponent().path }
     public var label: String { "\(manager.rawValue) · \(location)" }
+    /// Identity this runtime takes on when it appears in update-check source coverage.
+    public var updateCheckTarget: UpdateCheckTarget {
+        .init(source: manager == .homebrew ? .homebrew : .npm, identifier: executable.path, name: label)
+    }
 
     public init(manager: PackageManager, executable: URL) {
         self.manager = manager
@@ -45,17 +52,45 @@ public struct SystemProfile: Sendable, Equatable {
     }
 }
 
+enum PackageRegistry {
+    static func validated(_ url: URL) -> URL? {
+        guard !url.absoluteString.contains(where: \.isNewline),
+              let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
+        if scheme == "https" { return url }
+        if scheme == "http", ["localhost", "127.0.0.1", "::1"].contains(host) { return url }
+        return nil
+    }
+
+    static func validated(_ raw: String) throws -> URL {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count <= 2_048, let url = URL(string: text), let valid = validated(url) else { throw CommandError.failed }
+        return valid
+    }
+
+    static func arguments(for registry: URL?) -> [String] {
+        registry.map { ["--registry=" + $0.absoluteString] } ?? []
+    }
+}
+
 public struct PackageRequest: Hashable, Codable, Sendable {
     public let method: InstallMethod
     public let package: String
     public let runtime: PackageRuntime
+    /// Exact npm registry origin captured by review. Nil only for non-npm or legacy records;
+    /// npm execution without it fails closed and requires a fresh review.
+    public let registryURL: URL?
 
-    public init?(method: InstallMethod, package: String, runtime: PackageRuntime) {
+    public init?(method: InstallMethod, package: String, runtime: PackageRuntime, registryURL: URL? = nil) {
         let manager: PackageManager = method == .npm ? .npm : .homebrew
         guard method.isDirect, runtime.manager == manager, Self.isValidName(package, manager: manager) else { return nil }
+        if let registryURL {
+            guard PackageRegistry.validated(registryURL) != nil else { return nil }
+        }
         self.method = method
         self.package = package
         self.runtime = runtime
+        self.registryURL = method == .npm ? registryURL : nil
     }
 
     /// Exact reviewed names only: no taps, registries, URLs, paths, flags, or version ranges.
@@ -68,7 +103,7 @@ public struct PackageRequest: Hashable, Codable, Sendable {
         switch method {
         case .homebrewCask: return ["install", "--cask", package]
         case .homebrewFormula: return ["install", "--formula", package]
-        default: return ["install", "--global", package]
+        default: return ["install", "--global", package] + PackageRegistry.arguments(for: registryURL)
         }
     }
 }
@@ -118,9 +153,9 @@ public enum PackageProvider {
                 guard casks.status == 0, formulae.status == 0 else { throw CommandError.failed }
                 packages.casks[runtime.id] = parseBrewList(casks.data)
                 packages.formulae[runtime.id] = parseBrewList(formulae.data)
-                checks.append(.init(name: runtime.label, detail: "Read installed casks and formulae.", succeeded: true))
+                checks.append(.init(target: runtime.updateCheckTarget, detail: "Read installed casks and formulae.", succeeded: true))
             } catch is CancellationError { throw CancellationError() }
-            catch { checks.append(.init(name: runtime.label, detail: "Installed packages couldn’t be read. Their install status is unknown.", succeeded: false)) }
+            catch { checks.append(.init(target: runtime.updateCheckTarget, detail: "Installed packages couldn’t be read. Their install status is unknown.", succeeded: false)) }
         }
         for runtime in npm {
             try Task.checkCancellation()
@@ -129,32 +164,47 @@ public enum PackageProvider {
                 // npm exits 1 for some tree problems while still printing valid JSON.
                 guard [0, 1].contains(output.status) else { throw CommandError.failed }
                 packages.npm[runtime.id] = try parseNpmList(output.data)
-                checks.append(.init(name: runtime.label, detail: "Read top-level global packages in this runtime.", succeeded: true))
+                checks.append(.init(target: runtime.updateCheckTarget, detail: "Read top-level global packages in this runtime.", succeeded: true))
             } catch is CancellationError { throw CancellationError() }
-            catch { checks.append(.init(name: runtime.label, detail: "Global packages couldn’t be read. Their install status is unknown.", succeeded: false)) }
+            catch { checks.append(.init(target: runtime.updateCheckTarget, detail: "Global packages couldn’t be read. Their install status is unknown.", succeeded: false)) }
         }
         return (packages, checks)
     }
 
+    /// The newest installed version of each package. Homebrew can keep older versions beside it, in no dependable order.
     public static func parseBrewList(_ data: Data) -> [String: String] {
-        var result: [String: String] = [:]
+        parseBrewVersions(data).mapValues { versions in
+            versions.max { $0.compare($1, options: .numeric) == .orderedAscending } ?? ""
+        }
+    }
+
+    /// Every installed version Homebrew lists for each package.
+    public static func parseBrewVersions(_ data: Data) -> [String: [String]] {
+        var result: [String: [String]] = [:]
         for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ")
             guard let name = parts.first, PackageRequest.isValidName(String(name), manager: .homebrew) else { continue }
-            result[String(name)] = parts.dropFirst().last.map(String.init) ?? ""
+            result[String(name)] = parts.dropFirst().map(String.init)
         }
         return result
     }
 
     public static func parseNpmList(_ data: Data) throws -> [String: String] {
-        struct Item: Decodable { let version: String? }
+        struct Item: Decodable { let version: String?; let missing: Bool? }
         struct Payload: Decodable { let dependencies: [String: Item]? }
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], object["error"] == nil,
-              (object["problems"] as? [String] ?? []).isEmpty else { throw CommandError.failed }
-        let payload = try JSONDecoder().decode(Payload.self, from: data)
-        return (payload.dependencies ?? [:]).reduce(into: [:]) { result, item in
-            if PackageRequest.isValidName(item.key, manager: .npm) { result[item.key] = item.value.version ?? "" }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], object["error"] == nil else {
+            throw CommandError.failed
         }
+        let problems = object["problems"] as? [String] ?? []
+        let payload = try JSONDecoder().decode(Payload.self, from: data)
+        let result = (payload.dependencies ?? [:]).reduce(into: [String: String]()) { result, item in
+            guard PackageRequest.isValidName(item.key, manager: .npm), item.value.missing != true else { return }
+            if let version = item.value.version, !version.isEmpty {
+                result[item.key] = version
+            }
+        }
+        if !problems.isEmpty && result.isEmpty { throw CommandError.failed }
+        return result
     }
 
     // MARK: Verification
@@ -165,8 +215,9 @@ public enum PackageProvider {
         let key = route.method.rawValue + ":" + package
         switch route.method {
         case .npm:
-            let registry = try await npmRegistry(for: runtime)
-            let output = try await CommandRunner.run(runtime.executable, arguments: ["view", request.package, "name", "version", "engines", "scripts", "--json"], timeout: 45)
+            let registry = try await npmRegistry(for: runtime, package: request.package)
+            let output = try await CommandRunner.run(runtime.executable,
+                arguments: ["view", request.package, "name", "version", "engines", "scripts", "--json"] + PackageRegistry.arguments(for: registry), timeout: 45)
             return try parseNpmView(output.data, key: key, registryURL: registry)
         default:
             let output = try await CommandRunner.run(runtime.executable, arguments: ["info", "--json=v2", route.method == .homebrewCask ? "--cask" : "--formula", request.package], timeout: 90, includeErrors: true)
@@ -183,7 +234,9 @@ public enum PackageProvider {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let item = (root[cask ? "casks" : "formulae"] as? [[String: Any]])?.first else { throw CommandError.failed }
         let name = (cask ? item["token"] : item["name"]) as? String
-        let version = cask ? item["version"] as? String : (item["versions"] as? [String: Any])?["stable"] as? String
+        let baseVersion = cask ? item["version"] as? String : (item["versions"] as? [String: Any])?["stable"] as? String
+        let revision = cask ? 0 : (item["revision"] as? Int ?? 0)
+        let version = baseVersion.map { revision > 0 ? "\($0)_\(revision)" : $0 }
         var minimum: String?
         var arm = false
         var dependencies: [String] = []
@@ -231,17 +284,32 @@ public enum PackageProvider {
                      runsInstallScripts: !scripts.isDisjoint(with: ["preinstall", "install", "postinstall"]), checkedAt: checkedAt, registryURL: registryURL)
     }
 
-    /// Reads and validates the registry npm will actually contact. Credentials and insecure remote origins are rejected.
-    public static func npmRegistry(for runtime: PackageRuntime) async throws -> URL {
+    /// Reads and validates the effective registry for this package's scope. An explicitly
+    /// configured scope registry wins; an unset scope falls back to npm's default registry.
+    /// Credentials and insecure remote origins are rejected.
+    public static func npmRegistry(for runtime: PackageRuntime, package: String? = nil) async throws -> URL {
         guard runtime.manager == .npm else { throw CommandError.failed }
-        let output = try await CommandRunner.run(runtime.executable, arguments: ["config", "get", "registry"], timeout: 20)
-        let value = String(decoding: output.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard output.status == 0, value.count <= 2_048, let url = URL(string: value), let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host)) else {
-            throw CommandError.failed
+        if let package { guard PackageRequest.isValidName(package, manager: .npm) else { throw CommandError.failed } }
+        let scopeKey: String?
+        if let package, package.hasPrefix("@"), let slash = package.firstIndex(of: "/") {
+            scopeKey = String(package[..<slash]) + ":registry"
+        } else {
+            scopeKey = nil
         }
-        return url
+
+        func read(_ key: String) async throws -> String {
+            let output = try await CommandRunner.run(runtime.executable, arguments: ["config", "get", key], timeout: 20)
+            guard output.status == 0 else { throw CommandError.failed }
+            return String(decoding: output.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let scopeKey {
+            let scoped = try await read(scopeKey)
+            if !scoped.isEmpty && !["undefined", "null"].contains(scoped.lowercased()) {
+                return try PackageRegistry.validated(scoped)
+            }
+        }
+        return try PackageRegistry.validated(try await read("registry"))
     }
 
     public static func nodeVersion(for runtime: PackageRuntime) async -> String? {
@@ -294,8 +362,9 @@ public enum PackageProvider {
 
     public static func installArguments(_ request: PackageRequest, reviewedVersion: String) throws -> [String] {
         if request.method == .npm {
-            guard reviewedVersion.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?(\\+[A-Za-z0-9.-]+)?$", options: .regularExpression) != nil else { throw CommandError.failed }
-            return ["install", "--global", request.package + "@" + reviewedVersion]
+            guard let registry = request.registryURL, PackageRegistry.validated(registry) != nil,
+                  reviewedVersion.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?(\\+[A-Za-z0-9.-]+)?$", options: .regularExpression) != nil else { throw CommandError.failed }
+            return ["install", "--global", request.package + "@" + reviewedVersion] + PackageRegistry.arguments(for: registry)
         }
         return request.installArguments
     }
@@ -303,8 +372,10 @@ public enum PackageProvider {
     public static func installedVersion(_ request: PackageRequest) async -> String? {
         switch request.method {
         case .npm:
-            guard let output = try? await CommandRunner.run(request.runtime.executable, arguments: ["ls", "--global", "--depth=0", "--json"]),
-                  let packages = try? parseNpmList(output.data) else { return nil }
+            guard let registry = request.registryURL, PackageRegistry.validated(registry) != nil,
+                  let output = try? await CommandRunner.run(request.runtime.executable,
+                      arguments: ["ls", "--global", "--depth=0", "--json"] + PackageRegistry.arguments(for: registry)),
+                  [0, 1].contains(output.status), let packages = try? parseNpmList(output.data) else { return nil }
             return packages[request.package]
         default:
             guard let output = try? await CommandRunner.run(request.runtime.executable, arguments: ["list", "--versions", request.method == .homebrewCask ? "--cask" : "--formula", request.package]),

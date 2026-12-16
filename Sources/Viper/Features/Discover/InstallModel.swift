@@ -27,6 +27,8 @@ struct InstallQueueItem: Identifiable {
     let request: PackageRequest
     let reviewedVersion: String?
     let reviewedRegistry: URL?
+    /// The write-ahead PackageOperation this item belongs to; nil for items queued before recovery journals existed.
+    var operationID: UUID?
     var state: InstallState = .queued
     var log = ""
     var progress: OperationProgress?
@@ -51,7 +53,7 @@ extension AppModel {
     }
 
     /// Loads the catalog on demand. Nothing here contacts the network.
-    func loadDiscover() {
+    func loadDiscover(detect: Bool = true) {
         if catalog == nil {
             do {
                 catalog = try Catalog.builtIn()
@@ -62,7 +64,7 @@ extension AppModel {
                 return
             }
         }
-        if installEnvironment == nil { detectInstallations() }
+        if detect && installEnvironment == nil { detectInstallations() }
     }
 
     /// Cached availability older than a day is shown as stale. Adding stays allowed: review always re-fetches, and only that fresh metadata can authorise an install.
@@ -91,8 +93,8 @@ extension AppModel {
     }
 
     func detectInstallations(thenCheckAvailability: Bool = false) {
-        guard !detectingInstalls, !installing, !maintenanceBusy, !checkingUpdates, !refreshingCatalog, reviewTask == nil, let catalog else { return }
-        detectingInstalls = true
+        guard operations.blocker(for: .installDetection) == nil, let catalog else { return }
+        startOperation(.installDetection)
         catalogMessage = nil
         let task = Task.detached(priority: .utility) { try await Self.detectEnvironment(catalog: catalog) }
         detectionTask = task
@@ -103,7 +105,7 @@ extension AppModel {
                 self.inventory = inventory
                 if let id = npmRuntimeID, !environment.npm.contains(where: { $0.id == id }) { npmRuntimeID = nil }
                 installSelection.removeAll { id in catalog.entry(id).flatMap { status(for: $0) }?.isSelectable != true }
-                detectingInstalls = false
+                endOperation(.installDetection)
                 detectionTask = nil
                 if thenCheckAvailability, !environment.homebrew.isEmpty || !environment.npm.isEmpty { refreshCatalogMetadata() }
                 return
@@ -112,7 +114,7 @@ extension AppModel {
             } catch {
                 catalogMessage = "Viper couldn’t check what’s installed. Try again."
             }
-            detectingInstalls = false
+            endOperation(.installDetection)
             detectionTask = nil
         }
     }
@@ -121,7 +123,7 @@ extension AppModel {
         await ShellEnvironment.refresh()
         let homebrew = PackageRuntime.detect(.homebrew)
         let npm = PackageRuntime.detect(.npm)
-        let inventory = try AppInventory.read()
+        let inventory = try AppEnvironment.current.readApplications()
         let (packages, found) = try await PackageProvider.installedPackages(homebrew: homebrew, npm: npm)
         var checks = found
         var nodes: [String: String] = [:]
@@ -142,7 +144,7 @@ extension AppModel {
 
     /// Asks Homebrew and npm for current metadata. Runs only when the user requests it.
     func refreshCatalogMetadata() {
-        guard !refreshingCatalog, !installing, !maintenanceBusy, !checkingUpdates, !detectingInstalls, reviewTask == nil, let catalog, let environment = installEnvironment else { return }
+        guard operations.blocker(for: .catalogRefresh) == nil, let catalog, let environment = installEnvironment else { return }
         let npm = npmRuntime
         let routes: [(CatalogEntry, PackageRuntime)] = catalog.apps.compactMap { entry in
             guard entry.install.method.isDirect, let runtime = entry.install.method == .npm ? npm : environment.preferredHomebrew else { return nil }
@@ -152,7 +154,7 @@ extension AppModel {
             notice = "Set up Homebrew or npm first. Availability is checked with the package manager that would install each app."
             return
         }
-        refreshingCatalog = true
+        startOperation(.catalogRefresh)
         catalogProgress = "Checking \(routes.count) packages…"
         catalogRefreshTask = Task {
             let (found, failures) = await verify(routes)
@@ -162,7 +164,7 @@ extension AppModel {
                 try? catalogMetadata.save(to: AppPaths.catalogMetadata)
                 if failures > 0 { notice = "\(failures) package\(failures == 1 ? "" : "s") couldn’t be checked. Check your connection and try again; their availability is unknown." }
             }
-            refreshingCatalog = false
+            endOperation(.catalogRefresh)
             catalogRefreshTask = nil
         }
     }
@@ -213,11 +215,12 @@ extension AppModel {
 
     /// Revalidates installed state and package metadata immediately before showing the exact plan.
     func reviewInstall(_ ids: [String]? = nil) {
-        guard reviewTask == nil, !installing, !maintenanceBusy, !checkingUpdates, !refreshingCatalog, !detectingInstalls, let catalog else { return }
+        guard operations.blocker(for: .installReview) == nil, let catalog else { return }
         let entryIDs = ids ?? installSelection
         let entries = entryIDs.compactMap(catalog.entry)
         guard !entries.isEmpty else { return }
         installReview = InstallReview(entryIDs: entryIDs)
+        startOperation(.installReview)
         reviewTask = Task {
             do {
                 let detection = Task.detached(priority: .utility) { try await Self.detectEnvironment(catalog: catalog) }
@@ -243,6 +246,7 @@ extension AppModel {
                 notice = "Viper couldn’t check what’s installed, so nothing was queued. Try again."
             }
             reviewTask = nil
+            endOperation(.installReview)
         }
     }
 
@@ -253,15 +257,23 @@ extension AppModel {
 
     func confirmInstall() {
         guard settings.allowReviewedChanges else {
-            notice = "Viper is in read-only safety mode. Enable reviewed changes in Settings before installing software."
+            notice = "Viper is only looking right now (read-only). Turn on “Allow cleaning and updates” in Settings before installing software."
             return
         }
         guard !refuseUntilJournalReviewed() else { return }
-        guard !checkingUpdates, !refreshingCatalog, !detectingInstalls, !installing, !maintenanceBusy, let review = installReview, review.items != nil else { return }
+        guard operations.blocker(for: .install) == nil, let review = installReview, review.items != nil else { return }
+        var queued: [InstallQueueItem] = []
         for item in review.installable {
             guard case .install(let request) = item.decision, !installQueue.contains(where: { $0.entry.id == item.entry.id && !$0.state.isFinished }) else { continue }
-            let registry = item.entry.metadataKey.flatMap { catalogMetadata.items[$0]?.registryURL }
-            installQueue.append(InstallQueueItem(entry: item.entry, request: request, reviewedVersion: item.version, reviewedRegistry: registry))
+            // Use the provenance captured in this reviewed request, not a later cache refresh.
+            let registry = request.registryURL
+            queued.append(InstallQueueItem(entry: item.entry, request: request, reviewedVersion: item.version, reviewedRegistry: registry))
+        }
+        if !queued.isEmpty {
+            let operationID = beginOperation(kind: .install, items: queued.map { .init(installID: $0.id, entryID: $0.entry.id, name: $0.entry.name, request: $0.request, reviewedVersion: $0.reviewedVersion, registryURL: $0.reviewedRegistry) })
+            guard let operationID else { return }
+            for index in queued.indices { queued[index].operationID = operationID }
+            installQueue.append(contentsOf: queued)
         }
         installSelection.removeAll { review.entryIDs.contains($0) }
         installReview = nil
@@ -273,7 +285,7 @@ extension AppModel {
     /// Mutating package operations run strictly one at a time.
     private func runInstallQueue() {
         guard !installing, installQueue.contains(where: { $0.state == .queued }) else { return }
-        installing = true
+        startOperation(.install)
         Task {
             while let index = installQueue.firstIndex(where: { $0.state == .queued }) {
                 if let reason = ReviewedChangePolicy.waitingWorkBlocked(changesAllowed: settings.allowReviewedChanges, journalNeedsReview: !settings.preservedJournals.isEmpty) {
@@ -285,6 +297,12 @@ extension AppModel {
                 installQueue[index].startedAt = Date()
                 installQueue[index].progress = OperationProgress(phase: .preparing, detail: "Rechecking installed apps and the reviewed version…")
                 let item = installQueue[index]
+                guard markOperation(item.operationID, item: item.id.uuidString, state: .started) else {
+                    installQueue[index].state = .cancelled
+                    _ = record(installQueue[index])
+                    cancelPendingInstalls()
+                    break
+                }
                 // A queue may wait for minutes. Refresh ownership, compatibility, and version before each mutation.
                 let result: (outcome: PackageProvider.InstallOutcome, log: String)
                 do {
@@ -321,12 +339,9 @@ extension AppModel {
                     break
                 }
             }
-            installing = false
+            endOperation(.install)
             detectInstallations()
-            if let settled = onInstallsSettled {
-                onInstallsSettled = nil
-                settled()
-            }
+            loadCommandLineTools()
         }
     }
 
@@ -351,11 +366,12 @@ extension AppModel {
             default: return ("Unknown", nil, "")
             }
         }()
+        let operationOK = !item.state.isFinished || markOperation(item.operationID, item: item.id.uuidString, state: item.state == .cancelled ? .cancelled : .finished, outcome: outcome)
         let entry = InstallJournalEntry(appID: item.entry.id, appName: item.entry.name, source: item.request.method.sourceLabel, package: item.request.package,
                                         runtime: item.request.runtime.executable.path, outcome: outcome, version: version, detail: detail)
         do {
             installJournal = try InstallJournal.append(entry, to: AppPaths.installJournal)
-            return true
+            return operationOK
         } catch let error as JournalStore.Unreadable {
             installJournal.append(entry)
             settings.preservedJournals.insert(error.preservedAt.path)

@@ -14,9 +14,26 @@ public struct FileIdentity: Hashable, Codable, Sendable {
     public let changeSeconds: Int64
     public let changeNanoseconds: Int64
 
+    /// Content modification time from the same `lstat` as the rest of this identity. Zero means the file system did not record one.
+    public var modificationDate: Date? {
+        Self.date(seconds: modificationSeconds, nanoseconds: modificationNanoseconds)
+    }
+
+    /// A positive timestamp. Zero and negative values stay unknown rather than becoming 1 January 1970.
+    public static func date(seconds: Int64, nanoseconds: Int64) -> Date? {
+        guard seconds > 0 else { return nil }
+        let nanos = min(max(nanoseconds, 0), 999_999_999)
+        return Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanos) / 1_000_000_000)
+    }
+
     public static func read(_ url: URL) -> FileIdentity? {
         var info = stat()
         guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) != S_IFLNK else { return nil }
+        return snapshot(info)
+    }
+
+    /// Reuse the scanner's lstat so identity and displayed sizes describe the same file.
+    static func snapshot(_ info: stat) -> Self {
         return .init(device: UInt64(UInt32(bitPattern: info.st_dev)), inode: UInt64(info.st_ino), mode: UInt32(info.st_mode),
                      byteCount: Int64(info.st_size), modificationSeconds: Int64(info.st_mtimespec.tv_sec),
                      modificationNanoseconds: Int64(info.st_mtimespec.tv_nsec), changeSeconds: Int64(info.st_ctimespec.tv_sec),
@@ -170,7 +187,10 @@ public struct RemovalItem: Identifiable, Hashable, Sendable {
     /// The app bundle or package itself. Everything else depends on it being removed first.
     public let isRequired: Bool
 
-    public var selectedByDefault: Bool { isRequired || confidence == .exact }
+    /// The setting promises rebuildable items; preferences and app data always need explicit selection.
+    public var selectedByDefault: Bool {
+        isRequired || (confidence == .exact && [.caches, .logs, .temporary, .developer].contains(kind) && warning == nil)
+    }
 
     public init(url: URL, kind: RemovalKind, confidence: MatchConfidence, reason: String, warning: String?, size: Int64?,
                 identity: FileIdentity?, signature: RemovalSignature? = nil, parentPath: String, action: RemovalAction, isRequired: Bool) {
@@ -202,6 +222,18 @@ public struct UninstallPlan: Sendable {
     /// Hard stops. Nothing can be removed while any exist.
     public let blockers: [String]
     public let createdAt: Date
+    /// Incomplete coverage can limit related-file removal without blocking the app itself.
+    public let notes: [String]
+
+    public init(name: String, bundleIdentifier: String?, items: [RemovalItem], kept: [KeptItem], blockers: [String], createdAt: Date, notes: [String] = []) {
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.items = items
+        self.kept = kept
+        self.blockers = blockers
+        self.createdAt = createdAt
+        self.notes = notes
+    }
 
     public var canProceed: Bool { blockers.isEmpty && items.contains(where: \.isRequired) }
     public var required: RemovalItem? { items.first(where: \.isRequired) }
@@ -213,14 +245,16 @@ public struct UninstallContext: Sendable {
     public let tools: [CommandLinePackage]
     public let protectedBundleIdentifiers: Set<String>
     public let homebrewPrefixes: [URL]
+    public let ownershipIsComplete: Bool
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, applications: [InstalledApplication], tools: [CommandLinePackage],
-                protectedBundleIdentifiers: Set<String>, homebrewPrefixes: [URL] = UpdateChecker.brewExecutables().map { $0.deletingLastPathComponent().deletingLastPathComponent() }) {
+                protectedBundleIdentifiers: Set<String>, homebrewPrefixes: [URL] = UpdateChecker.brewExecutables().map { $0.deletingLastPathComponent().deletingLastPathComponent() }, ownershipIsComplete: Bool = true) {
         self.home = home
         self.applications = applications
         self.tools = tools
         self.protectedBundleIdentifiers = protectedBundleIdentifiers
         self.homebrewPrefixes = homebrewPrefixes
+        self.ownershipIsComplete = ownershipIsComplete
     }
 
     var library: URL { home.appendingPathComponent("Library") }

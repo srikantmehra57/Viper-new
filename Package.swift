@@ -7,7 +7,8 @@ let package = Package(
     products: [.executable(name: "Viper", targets: ["Viper"])],
     targets: [
         .target(name: "ViperCore"),
-        .executableTarget(name: "Viper", dependencies: ["ViperCore"]),
-        .testTarget(name: "ViperCoreTests", dependencies: ["ViperCore"])
+        .executableTarget(name: "Viper", dependencies: ["ViperCore"], resources: [.copy("Fonts")]),
+        .testTarget(name: "ViperCoreTests", dependencies: ["ViperCore"]),
+        .testTarget(name: "ViperAppTests", dependencies: ["Viper", "ViperCore"])
     ]
 )

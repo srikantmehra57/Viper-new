@@ -8,58 +8,65 @@ struct MemoryView: View {
 
     var body: some View {
         let state = model.memory
-        PageHeading("Memory", subtitle: "Find apps and background processes holding memory you aren’t using.") {
+        PageHeading("Memory and startup", subtitle: "Apps and background processes holding memory you aren’t using.") {
             if state.loading {
-                Button("Cancel scan") { model.cancelMemoryScan(); model.stopLiveMemoryUpdates() }.buttonStyle(GlowButtonStyle(.secondary))
+                Button("Cancel scan") { model.cancelMemoryScan(); model.stopLiveMemoryUpdates() }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
             } else {
-                Button { model.scanMemory(); model.startLiveMemoryUpdates() } label: { Label(state.report == nil ? "Scan" : "Scan again", systemImage: "viewfinder") }
-                    .buttonStyle(GlowButtonStyle()).disabled(state.working)
+                Button { model.scanMemory(); model.startLiveMemoryUpdates() } label: { Label(state.report == nil ? "Scan" : "Scan again", systemImage: "arrow.clockwise") }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(state.working)
             }
         }
         .onAppear { model.startLiveMemoryUpdates() }
         .onDisappear { model.stopLiveMemoryUpdates() }
-        InfoLine(text: "macOS processes, anything launchd restarts, the app you’re using, and apps you open often are never offered. Apps quit normally and can ask to save.", icon: "shield")
         if state.loading {
-            HStack(spacing: 10) { ScanPulse(color: Palette.teal); Text("Sampling processes twice, two seconds apart…").font(.system(size: 13)) }
+            HStack(spacing: 10) {
+                ScanPulse()
+                Text("Sampling processes twice, two seconds apart…").font(.copy).foregroundStyle(Palette.muted)
+            }
+            .padding(.vertical, 6)
         }
         if let status = state.report?.status { MemoryStatusCard(status: status, live: model.memoryRefreshTask != nil) }
+        else if state.report != nil {
+            NoticeLine(text: "Whole-machine memory totals and pressure couldn’t be read from macOS.")
+        }
         if !state.outcomes.isEmpty { MemoryResultCard() }
         if let report = state.report {
             if report.candidates.isEmpty && !state.loading {
-                EmptyPanel(icon: "checkmark.seal", title: "Nothing worth quitting.",
+                EmptyPanel(icon: "checkmark", title: "Nothing worth quitting",
                            detail: "Everything using meaningful memory is either in use, used often, or owned by macOS.")
             } else if !report.candidates.isEmpty {
                 actionBar(state)
                 sections(state, report: report)
             }
         } else if !state.loading {
-            EmptyPanel(icon: "memorychip", title: "Ready when you are.",
+            EmptyPanel(icon: "memorychip", title: "Ready when you are",
                        detail: state.message ?? "Scan to see what’s holding memory. Nothing quits until you confirm.")
         }
+        StartupSection()
+        Footnote(text: "macOS processes, anything launchd restarts, the app you’re using, and apps you open often are never offered. Apps quit normally and can ask to save.")
     }
 
     private func actionBar(_ state: MemoryState) -> some View {
         let count = state.selection.count
-        return Card(color: Palette.teal) {
-            HStack(spacing: 14) {
-                Image(systemName: "memorychip").font(.system(size: 18)).frame(width: 44, height: 44).glowTile(Palette.teal, radius: 12)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(state.working ? state.progress : "Quit \(count) selected · about \(bytes(Int64(state.selectedFootprint)))")
-                        .font(.cardTitle).contentTransition(.numericText())
-                    Text(model.settings.allowReviewedChanges
-                         ? "Apps quit normally and may ask to save. Background processes get a stop request."
-                         : "Read-only safety mode is on — enable reviewed changes in Settings to quit anything.")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                }
-                Spacer()
-                if state.working { ScanPulse(color: Palette.teal) }
-                Button { confirming = true } label: { Label("Quit \(count) selected", systemImage: "power") }
-                    .buttonStyle(GlowButtonStyle(.danger))
-                    .disabled(count == 0 || state.working || model.maintenanceBusy || model.installing || !model.settings.allowReviewedChanges)
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(state.working ? state.progress : (count == 0 ? "Nothing selected" : "\(count) selected · about \(memoryBytes(state.selectedFootprint))"))
+                    .font(.switzer(size: 15, weight: .semibold)).monospacedDigit().contentTransition(.numericText())
+                Text(model.settings.allowReviewedChanges
+                     ? "Apps quit normally and may ask to save. Background processes get a stop request."
+                     : "Allow reviewed changes in Settings before quitting apps.")
+                    .font(.captionText).foregroundStyle(Palette.muted)
             }
+            Spacer(minLength: 12)
+            if state.working { ScanPulse() }
+            Button { confirming = true } label: { Label("Quit selected", systemImage: "power") }
+                .buttonStyle(ViperButtonStyle())
+                .disabled(count == 0 || state.working || model.maintenanceBusy || model.installing || !model.settings.allowReviewedChanges)
         }
+        .padding(.horizontal, 20).padding(.vertical, 16)
+        .background(TileSurface(highlighted: count > 0, radius: PageMetrics.cardRadius))
         .confirmationDialog("Quit \(count) item\(count == 1 ? "" : "s")?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Quit", role: .destructive) { model.stopSelectedMemory() }
+            Button("Quit", role: .destructive) { model.withChangeConsent { model.stopSelectedMemory() } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Apps quit normally and may ask you to save. Background processes get a stop request. Nothing is force quit unless you ask.")
@@ -67,31 +74,32 @@ struct MemoryView: View {
     }
 
     private func sections(_ state: MemoryState, report: MemoryReport) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: PageMetrics.sectionSpacing) {
             MemorySection(title: "Recommended", candidates: report.recommended, state: state)
             MemorySection(title: "Your call", candidates: report.optional, state: state)
-            if !report.kept.isEmpty {
-                Card {
+            VStack(alignment: .leading, spacing: 10) {
+                if !report.kept.isEmpty {
                     Disclosure("Kept (\(report.kept.count)) — found, but not offered") {
-                        VStack(alignment: .leading, spacing: 10) {
+                        ListCard {
                             ForEach(report.kept) { kept in
-                                HStack(alignment: .top) {
-                                    Text(kept.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                    RowText(title: kept.name, subtitle: kept.reason)
                                     Spacer()
-                                    Text(bytes(Int64(kept.footprint))).font(.system(size: 11, design: .monospaced))
-                                    Text(kept.reason).frame(maxWidth: 320, alignment: .trailing)
+                                    RowValue(text: memoryBytes(kept.footprint), muted: true)
                                 }
+                                .listRow()
                             }
-                        }.font(.system(size: 11)).foregroundStyle(Palette.muted).padding(.top, 8)
-                    }.font(.system(size: 12))
-                    Text(footer(report)).font(.system(size: 11)).foregroundStyle(Palette.faint)
+                        }
+                        .padding(.top, 8)
+                    }.font(.captionText)
                 }
+                Footnote(text: footer(report))
             }
         }
     }
 
     private func footer(_ report: MemoryReport) -> String {
-        var text = "\(report.smallProcessCount) small processes use about \(bytes(Int64(report.smallProcessBytes))) in total and aren’t listed."
+        var text = "\(report.smallProcessCount) small processes use about \(memoryBytes(report.smallProcessBytes)) in total and aren’t listed."
         if report.otherUserProcesses > 0 {
             text += " \(report.otherUserProcesses) processes belong to macOS or other users and aren’t shown."
         }
@@ -109,20 +117,15 @@ private struct MemorySection: View {
     var body: some View {
         if !candidates.isEmpty {
             let allSelected = candidates.allSatisfy { state.selection.contains($0.id) }
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(title.uppercased()).font(.system(size: 10, weight: .bold, design: .monospaced)).tracking(1.2).foregroundStyle(Palette.ink.opacity(0.9))
-                    Text("\(candidates.count) · \(bytes(Int64(candidates.reduce(0) { $0 + $1.footprint })))").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
-                    Spacer()
-                    Button(allSelected ? "Clear" : "Select all") { model.setMemoryCandidates(candidates, selected: !allSelected) }
-                        .buttonStyle(LinkButtonStyle()).disabled(state.working)
-                }.padding(.bottom, 8)
+            ListSection(title, detail: "\(candidates.count) · \(memoryBytes(candidates.reduce(0) { $0 + $1.footprint }))") {
+                Button(allSelected ? "Deselect all" : "Select all") { model.setMemoryCandidates(candidates, selected: !allSelected) }
+                    .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(state.working)
+            } content: {
                 LazyVStack(spacing: 0) {
                     ForEach(candidates) { candidate in
                         MemoryRow(candidate: candidate, selected: state.selection.contains(candidate.id)) { model.toggleMemoryCandidate(candidate) }
-                        if candidate.id != candidates.last?.id { GlowDivider().padding(.horizontal, 12) }
                     }
-                }.glassPanel()
+                }
             }
         }
     }
@@ -133,32 +136,31 @@ private struct MemoryRow: View {
     let selected: Bool
     let toggle: () -> Void
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             Toggle(isOn: Binding(get: { selected }, set: { _ in toggle() })) { EmptyView() }
-                .toggleStyle(ViperCheckboxStyle()).accessibilityLabel("Include \(candidate.name)")
-            icon.frame(width: 22, height: 22)
-            VStack(alignment: .leading, spacing: 4) {
+                .toggleStyle(.checkbox).accessibilityLabel("Include \(candidate.name)")
+            icon.frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(candidate.name).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                    ForEach(candidate.listeningPorts, id: \.self) { Tag(text: ":\($0)", color: Palette.teal) }
-                    if isBackground { Tag(text: "BACKGROUND", color: Palette.yellow) }
-                    if candidate.hasTerminal { Tag(text: "TERMINAL", color: Palette.blue) }
+                    Text(candidate.name).font(.rowTitle).lineLimit(1).truncationMode(.middle)
+                    ForEach(candidate.listeningPorts, id: \.self) { Tag(text: ":\($0)") }
+                    if isBackground { Tag(text: "Background", color: Palette.yellow) }
+                    if candidate.hasTerminal { Tag(text: "Terminal") }
                 }
-                Text(candidate.reasons.joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(candidate.reasons.joined(separator: " · ")).font(.captionText).foregroundStyle(Palette.muted)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 if let note = candidate.note {
-                    Text(note).font(.system(size: 11)).foregroundStyle(Palette.faint).fixedSize(horizontal: false, vertical: true)
+                    Text(note).font(.smallText).foregroundStyle(Palette.faint).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
-            Text(bytes(Int64(candidate.footprint))).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+            RowValue(text: memoryBytes(candidate.footprint), muted: !selected)
         }
-        .padding(12)
-        .background(Palette.isWebsite ? Palette.elevated.opacity(selected ? 1 : (hovering ? 0.7 : 0)) : (selected ? Palette.teal.opacity(0.05) : Color.white.opacity(hovering ? 0.04 : 0)))
-        .animation(Motion.hover, value: hovering)
-        .contentShape(Rectangle())
+        .listRow(hovering: hovering, inset: 44)
+        .animation(reduceMotion ? nil : Motion.hover, value: hovering)
         .onHover { hovering = $0 }
         .onTapGesture { toggle() }
     }
@@ -170,40 +172,51 @@ private struct MemoryRow: View {
 
     @ViewBuilder private var icon: some View {
         if let bundle = candidate.bundlePath {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: bundle)).resizable()
+            AppIconView(path: bundle, size: 28)
         } else {
-            Image(systemName: "terminal").font(.system(size: 15, weight: .regular)).foregroundStyle(Palette.muted)
+            RowGlyph(symbol: "terminal", size: 28)
         }
     }
 }
 
-/// Whole-machine memory: segmented bar plus pressure, and a LIVE marker while ticks refresh the page.
+/// Whole-machine memory: key figures, a segmented bar, and pressure. Marked live while ticks refresh the page.
 private struct MemoryStatusCard: View {
     let status: MemoryStatus
     var live = false
 
     var body: some View {
-        Card(color: pressureColor) {
-            HStack {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(bytes(Int64(status.used))) used of \(bytes(Int64(status.total)))").font(.system(size: 20, weight: .semibold)).tracking(-0.4).foregroundStyle(Palette.titleGradient)
-                    Text(interpretation).font(.system(size: 11)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+                    (Text(memoryBytes(status.used)).foregroundStyle(Palette.ink) + Text(" of \(memoryBytes(status.total))").foregroundStyle(Palette.faint))
+                        .font(.pageTitle).tracking(-0.8).monospacedDigit()
+                    Text(interpretation).font(.captionText).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                if live { Tag(text: "LIVE", color: Palette.mint, pulse: true) }
-                Tag(text: status.pressure.rawValue.uppercased(), color: pressureColor)
+                if live { Tag(text: "Live", color: Palette.mint, pulse: true) }
+                Tag(text: pressureLabel, color: pressureColor)
             }
             MemoryBar(status: status)
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 legend("App", MemoryBar.appColor)
                 legend("Wired", MemoryBar.wiredColor)
                 legend("Compressed", MemoryBar.compressedColor)
                 legend("Cached", MemoryBar.cachedColor)
                 Spacer()
                 if status.swapUsed > 0 {
-                    Text("Swap \(bytes(Int64(status.swapUsed)))").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
+                    Text("Swap \(memoryBytes(status.swapUsed))").font(.smallText).monospacedDigit().foregroundStyle(Palette.muted)
                 }
             }
+        }
+        .padding(20)
+        .background(TileSurface(radius: PageMetrics.cardRadius))
+    }
+
+    private var pressureLabel: String {
+        switch status.pressure {
+        case .normal: return "Relaxed"
+        case .warning: return "Under strain"
+        case .critical: return "Struggling"
         }
     }
 
@@ -211,7 +224,7 @@ private struct MemoryStatusCard: View {
         switch status.pressure {
         case .normal: return Palette.mint
         case .warning: return Palette.yellow
-        case .critical: return Palette.rose
+        case .critical: return Palette.peach
         }
     }
 
@@ -222,51 +235,46 @@ private struct MemoryStatusCard: View {
     }
 
     private func legend(_ name: String, _ color: Color) -> some View {
-        HStack(spacing: 5) {
-            Swatch(color: color, size: Palette.isWebsite ? 6 : 5)
-            Text(name).font(.system(size: 10)).foregroundStyle(Palette.muted)
+        HStack(spacing: 6) {
+            Swatch(color: color, size: 6)
+            Text(name).font(.smallText).foregroundStyle(Palette.muted)
         }
     }
 }
 
-/// One track segmented into app / wired / compressed / cached, in the spirit of GlowMeter.
+/// One track segmented into app / wired / compressed / cached.
 private struct MemoryBar: View {
-    static var appColor: Color { Palette.isWebsite ? Palette.series[0] : Palette.lavender }
-    static var wiredColor: Color { Palette.isWebsite ? Palette.series[4] : Palette.yellow }
-    static var compressedColor: Color { Palette.isWebsite ? Palette.series[3] : Palette.blue }
-    static var cachedColor: Color { Palette.isWebsite ? Palette.seriesRest : Palette.slate }
+    static var appColor: Color { Palette.series[0] }
+    static var wiredColor: Color { Palette.series[4] }
+    static var compressedColor: Color { Palette.series[3] }
+    static var cachedColor: Color { Palette.seriesRest }
     let status: MemoryStatus
     @State private var shown = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
-            let total = max(status.total, 1)
-            let app = max(status.used - status.wired - status.compressed, 0)
+            let overhead = status.wired + status.compressed
+            let app = status.used > overhead ? status.used - overhead : 0
             let segments: [(bytes: UInt64, color: Color)] = [
                 (app, Self.appColor), (status.wired, Self.wiredColor),
                 (status.compressed, Self.compressedColor), (status.cached, Self.cachedColor)
-            ]
+            ].filter { $0.bytes > 0 }
+            let sum = segments.reduce(UInt64(0)) { $0 + $1.bytes }
+            let denominator = max(status.total, sum, 1)
+            let spacing: CGFloat = 2
+            let usableWidth = max(0, geometry.size.width - CGFloat(max(0, segments.count - 1)) * spacing)
             ZStack(alignment: .leading) {
-                if Palette.isWebsite {
-                    FlatTrack(radius: 2)
-                } else {
-                    Capsule().fill(Color.black.opacity(0.3))
-                        .overlay { Capsule().strokeBorder(LinearGradient(colors: [Color.black.opacity(0.3), Color.white.opacity(0.08)], startPoint: .top, endPoint: .bottom), lineWidth: 1) }
-                }
-                HStack(spacing: Palette.isWebsite ? 2 : 1) {
+                FlatTrack(radius: 2)
+                HStack(spacing: spacing) {
                     ForEach(segments.indices, id: \.self) { index in
-                        let width = shown ? geometry.size.width * CGFloat(segments[index].bytes) / CGFloat(total) : 0
-                        if Palette.isWebsite {
-                            RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(segments[index].color).frame(width: width)
-                        } else {
-                            Capsule().fill(segments[index].color.opacity(0.85)).frame(width: width)
-                        }
+                        let width = shown ? usableWidth * CGFloat(segments[index].bytes) / CGFloat(denominator) : 0
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(segments[index].color).frame(width: width)
                     }
                 }
             }
         }
-        .frame(height: Palette.isWebsite ? 12 : 10)
+        .frame(height: 8)
         .onAppear {
             if reduceMotion { shown = true } else { withAnimation(.spring(response: 1.1, dampingFraction: 0.86).delay(0.15)) { shown = true } }
         }
@@ -287,41 +295,42 @@ private struct MemoryResultCard: View {
             if case .stopped(let estimate) = outcome.result { return sum + Int64(estimate) }
             return sum
         }
-        Card(color: problems.isEmpty && survivors.isEmpty ? Palette.mint : Palette.yellow) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Stopped \(stopped.count) item\(stopped.count == 1 ? "" : "s") · freed about \(bytes(freed))").font(.cardTitle)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                RowGlyph(symbol: problems.isEmpty && survivors.isEmpty ? "checkmark" : "exclamationmark", size: 34,
+                         tint: problems.isEmpty && survivors.isEmpty ? Palette.mint : Palette.yellow)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Stopped \(stopped.count) item\(stopped.count == 1 ? "" : "s") · freed about \(memoryBytes(UInt64(max(0, freed))))")
+                        .font(.switzer(size: 14, weight: .semibold))
                     Text(problems.isEmpty && survivors.isEmpty ? "Everything asked to stop has stopped."
-                         : "\(survivors.count + problems.count) item\(survivors.count + problems.count == 1 ? "" : "s") need a decision. Details below.")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                         : "\(survivors.count + problems.count) item\(survivors.count + problems.count == 1 ? "" : "s") need a decision.")
+                        .font(.captionText).foregroundStyle(Palette.muted)
                 }
                 Spacer()
-                Button("Done") { model.memory.outcomes = [] }.buttonStyle(GlowButtonStyle(.secondary))
+                Button("Done") { model.memory.outcomes = [] }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
             }
+            .padding(.horizontal, 18).padding(.vertical, 14)
             ForEach(survivors) { outcome in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.yellow).frame(width: 16)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(outcome.candidate.name).font(.system(size: 12, weight: .semibold))
-                        Text("Still running — it may be waiting for you to save, or it ignored the stop request.")
-                            .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                    }
+                HStack(spacing: 12) {
+                    Circle().fill(Palette.yellow).frame(width: 6, height: 6)
+                    RowText(title: outcome.candidate.name, subtitle: "Still running — it may be waiting for you to save, or it ignored the stop request.")
                     Spacer()
                     Button { forcing = outcome } label: { Label("Force quit", systemImage: "bolt") }
-                        .buttonStyle(GlowButtonStyle(.danger, compact: true))
+                        .buttonStyle(ViperButtonStyle(.danger, compact: true))
                 }
+                .listRow()
             }
             ForEach(problems) { outcome in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.yellow).frame(width: 16)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(outcome.candidate.name).font(.system(size: 12, weight: .semibold))
-                        if case .skipped(let reason) = outcome.result { Text(reason).font(.system(size: 11)).foregroundStyle(Palette.muted) }
-                        if case .failed(let reason) = outcome.result { Text(reason).font(.system(size: 11)).foregroundStyle(Palette.muted) }
-                    }
+                HStack(spacing: 12) {
+                    Circle().fill(Palette.yellow).frame(width: 6, height: 6)
+                    RowText(title: outcome.candidate.name, subtitle: reason(outcome))
+                    Spacer()
                 }
+                .listRow()
             }
         }
+        .background(TileSurface(radius: PageMetrics.cardRadius))
+        .clipShape(RoundedRectangle(cornerRadius: PageMetrics.cardRadius, style: .continuous))
         .confirmationDialog("Force quit \(forcing?.candidate.name ?? "")?", isPresented: Binding(get: { forcing != nil }, set: { if !$0 { forcing = nil } }), titleVisibility: .visible) {
             if let forcing {
                 Button("Force quit", role: .destructive) { model.forceQuitMemory(forcing); self.forcing = nil }
@@ -331,4 +340,15 @@ private struct MemoryResultCard: View {
             Text("Force quitting can lose unsaved work.")
         }
     }
+}
+
+private func reason(_ outcome: MemoryStopOutcome) -> String {
+    switch outcome.result {
+    case .skipped(let reason), .failed(let reason): return reason
+    default: return ""
+    }
+}
+
+func memoryBytes(_ count: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(clamping: count), countStyle: .memory)
 }

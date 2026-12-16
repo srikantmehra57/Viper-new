@@ -21,6 +21,8 @@ public enum CommandError: LocalizedError {
 }
 
 public enum CommandRunner {
+    private static let outputLimit = 8_000_000
+
     /// Fixed executable plus argument array; never runs a shell command string.
     /// `includeErrors` captures diagnostic output separately for operations whose result is explained to the user.
     /// `onOutput` receives new output while the command runs, for live progress. It never changes what is returned.
@@ -94,8 +96,11 @@ public enum CommandRunner {
                 streamNewOutput()
                 try Task.checkCancellation()
                 guard Date() < deadline else { throw CommandError.timeout }
-                let size = [output, errorOutput].reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-                guard size <= 8_000_000 else { throw CommandError.outputLimit }
+                // Read the live descriptors; URL resource values may cache an earlier file size.
+                var stdoutInfo = stat(), stderrInfo = stat()
+                guard fstat(handle.fileDescriptor, &stdoutInfo) == 0,
+                      fstat(errorHandle.fileDescriptor, &stderrInfo) == 0 else { throw CommandError.failed }
+                guard stdoutInfo.st_size + stderrInfo.st_size <= Self.outputLimit else { throw CommandError.outputLimit }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
         } catch {
@@ -107,10 +112,21 @@ public enum CommandRunner {
         watcher.cancel()
         streamNewOutput()
         try Task.checkCancellation()
-        let data = try Data(contentsOf: output)
-        let errors = try Data(contentsOf: errorOutput)
-        guard data.count + errors.count <= 8_000_000 else { throw CommandError.outputLimit }
+        let data = try readOutput(output, limit: Self.outputLimit)
+        let errors = try readOutput(errorOutput, limit: Self.outputLimit - data.count)
         return .init(status: child.status ?? -1, data: data, errors: errors)
+    }
+
+    /// Bound allocations even when a fast command exits between size checks or a child still writes output.
+    static func readOutput(_ url: URL, limit: Int) throws -> Data {
+        let reader = try FileHandle(forReadingFrom: url)
+        defer { try? reader.close() }
+        var data = Data()
+        while let chunk = try reader.read(upToCount: min(65_536, limit - data.count + 1)), !chunk.isEmpty {
+            guard chunk.count <= limit - data.count else { throw CommandError.outputLimit }
+            data.append(chunk)
+        }
+        return data
     }
 
     /// Starts the command in its own process group before it can fork, so a timeout can signal the whole tree.
@@ -180,9 +196,8 @@ private final class SpawnedCommand: @unchecked Sendable {
 
     /// Records descendants, including ones that later leave the group, so a later stop can still signal them.
     func rememberTree() {
-        var found = ProcessTree.descendants(of: pid)
         let prior = lock.withLock { seenPIDs }
-        for old in prior { found.formUnion(ProcessTree.descendants(of: old)) }
+        let found = ProcessTree.descendants(of: prior.union([pid]))
         lock.withLock { seenPIDs.formUnion(found) }
     }
 
@@ -254,15 +269,24 @@ private final class SpawnedCommand: @unchecked Sendable {
 }
 
 /// Child processes of one command. A new session is still a child until its parent exits, so it can be signalled directly.
-private enum ProcessTree {
+enum ProcessTree {
     static func descendants(of root: pid_t) -> Set<pid_t> {
+        descendants(of: [root])
+    }
+
+    /// Walk overlapping roots once per sample, including previously seen children that were reparented.
+    /// `children` is injectable so traversal cost and orphan coverage can be verified without live processes.
+    static func descendants(of roots: Set<pid_t>, children: (pid_t) -> [pid_t] = childPIDs) -> Set<pid_t> {
         var result = Set<pid_t>()
-        var pending = childPIDs(of: root)
+        var visited = Set<pid_t>()
+        var pending = Array(roots)
         while let next = pending.popLast() {
-            guard next > 1, result.insert(next).inserted else { continue }
-            pending.append(contentsOf: childPIDs(of: next))
+            guard next > 1, visited.insert(next).inserted else { continue }
+            let found = children(next).filter { $0 > 1 }
+            result.formUnion(found)
+            pending.append(contentsOf: found)
         }
-        return result
+        return result.subtracting(roots)
     }
 
     static func alive(_ pids: some Sequence<pid_t>) -> [pid_t] {

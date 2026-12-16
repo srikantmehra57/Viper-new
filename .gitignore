@@ -23,3 +23,7 @@ DerivedData/
 # Local material kept outside version control (product website, promo renders)
 website/
 brag-output*/
+
+# Switzer is embedded in builds from the official Fontshare download.
+Sources/Viper/Fonts/*.otf
+Sources/Viper/Fonts/FFL.txt

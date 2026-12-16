@@ -9,7 +9,11 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare Switzer
+        run: bash scripts/prepare-fonts.sh
       - name: Run unit tests
         run: swift test
       - name: Build release
         run: swift build -c release
+      - name: Check app packaging and signature
+        run: bash scripts/build-app.sh release --skip-build --smoke-test

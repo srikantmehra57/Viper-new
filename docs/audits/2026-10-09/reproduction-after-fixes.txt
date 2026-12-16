@@ -1,0 +1,5 @@
+Storage file identity changed: true
+Stale scan still accepted: false
+Incomplete inventory offered leftover count: 0
+Incomplete inventory marked exact: false
+Incomplete inventory default-selectable: false

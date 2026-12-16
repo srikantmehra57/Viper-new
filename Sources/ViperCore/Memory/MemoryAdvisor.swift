@@ -405,7 +405,7 @@ public enum MemoryAdvisor {
     // MARK: Formatting
 
     static func memoryString(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .memory)
     }
 
     private static func oneDecimal(_ value: Double) -> String {

@@ -1,6 +1,7 @@
 import Foundation
 
 public enum UninstallPlanner {
+    public static let incompleteOwnershipNote = "Related files are kept because app and tool ownership could not be fully checked. You can still uninstall this item. Refresh the list and review again to include related files."
     struct Scope {
         let folder: String
         let kind: RemovalKind
@@ -60,10 +61,14 @@ public enum UninstallPlanner {
                                warning: reviewWarning, size: try allocatedSize(app.url), identity: identity, signature: signature, parentPath: parent, action: .packageUninstall(cask), isRequired: true))
         case .none:
             let writable = access(app.url.path, W_OK) == 0 && access(app.url.deletingLastPathComponent().path, W_OK) == 0
-            let ownership = writable ? nil : "This app is owned by the system. macOS may ask for your password, or you can drag it to the Trash in Finder."
+            let ownership = writable ? nil : "macOS may ask for an administrator’s password to move this app to the Trash. Cancelling keeps the app and its related files."
             let warning = [ownership, reviewWarning].compactMap { $0 }.joined(separator: " ")
             items.append(.init(url: app.url, kind: .application, confidence: .exact, reason: "The app itself.",
                                warning: warning.isEmpty ? nil : warning, size: try allocatedSize(app.url), identity: identity, signature: signature, parentPath: parent, action: .trash, isRequired: true))
+        }
+
+        guard context.ownershipIsComplete else {
+            return .init(name: app.name, bundleIdentifier: app.bundleIdentifier, items: items, kept: [], blockers: blockers, createdAt: Date(), notes: [incompleteOwnershipNote])
         }
 
         let others = context.applications.filter { $0.url.standardizedFileURL.path != bundlePath }
@@ -149,6 +154,9 @@ public enum UninstallPlanner {
         var items = [RemovalItem(url: target, kind: .package, confidence: .exact, reason: "Removed by \(tool.runtime.manager.rawValue) with “\(request.displayCommand)”.",
                                  warning: runtimeWarning, size: tool.location.flatMap { try? allocatedSize($0) }, identity: nil, parentPath: canonicalParent(target),
                                  action: .packageUninstall(request), isRequired: true)]
+        guard context.ownershipIsComplete else {
+            return .init(name: tool.name, bundleIdentifier: nil, items: items, kept: [], blockers: blockers, createdAt: Date(), notes: [incompleteOwnershipNote])
+        }
         var kept: [KeptItem] = []
         let names = Set(toolNames(tool))
         let otherTools = context.tools.filter { $0.id != tool.id }
@@ -245,12 +253,12 @@ public enum UninstallPlanner {
     }
 
     static func isInApplicationFolder(_ url: URL, home: URL) -> Bool {
-        let path = url.standardizedFileURL.path
+        let path = canonicalParent(url) + "/" + url.lastPathComponent
         guard url.pathExtension.lowercased() == "app" else { return false }
         return applicationRoots(home: home).contains { path.hasPrefix($0 + "/") }
     }
 
-    static func applicationRoots(home: URL) -> [String] { ["/Applications", home.standardizedFileURL.path + "/Applications"] }
+    static func applicationRoots(home: URL) -> [String] { ["/Applications", home.resolvingSymlinksInPath().standardizedFileURL.path + "/Applications"] }
 
     public static func canonicalParent(_ url: URL) -> String { url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path }
 
@@ -294,15 +302,9 @@ public enum UninstallPlanner {
             let brew = prefix.appendingPathComponent("bin/brew")
             guard FileManager.default.isExecutableFile(atPath: brew.path) else { continue }
             for cask in children(of: prefix.appendingPathComponent("Caskroom")) {
-                let metadata = cask.appendingPathComponent(".metadata")
-                guard let files = FileManager.default.enumerator(at: metadata, includingPropertiesForKeys: [.fileSizeKey]) else { continue }
-                var declared = Set<String>()
-                for case let file as URL in files where ["json", "rb"].contains(file.pathExtension) {
-                    guard (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max < 2_000_000,
-                          let data = try? Data(contentsOf: file) else { continue }
-                    declared.formUnion(declaredAppNames(in: data, pathExtension: file.pathExtension))
+                if declaredAppNames(inCaskDirectory: cask).contains(bundleName) {
+                    matches.append((brew, cask.lastPathComponent))
                 }
-                if declared.contains(bundleName) { matches.append((brew, cask.lastPathComponent)) }
             }
         }
         let tokens = Array(Set(matches.map(\.token))).sorted()
@@ -317,14 +319,30 @@ public enum UninstallPlanner {
         var names = Set<String>()
         for prefix in prefixes {
             for cask in children(of: prefix.appendingPathComponent("Caskroom")) {
-                let metadata = cask.appendingPathComponent(".metadata")
-                guard let files = FileManager.default.enumerator(at: metadata, includingPropertiesForKeys: [.fileSizeKey]) else { continue }
-                for case let file as URL in files where ["json", "rb"].contains(file.pathExtension) {
-                    guard (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max < 2_000_000,
-                          let data = try? Data(contentsOf: file) else { continue }
-                    names.formUnion(declaredAppNames(in: data, pathExtension: file.pathExtension))
-                }
+                names.formUnion(declaredAppNames(inCaskDirectory: cask))
             }
+        }
+        return names
+    }
+
+    /// Bundle filenames declared by one installed Homebrew cask token.
+    public static func homebrewAppNames(for cask: String, prefixes: [URL]) -> Set<String> {
+        guard PackageRequest.isValidName(cask, manager: .homebrew), !cask.contains("/") else { return [] }
+        var names = Set<String>()
+        for prefix in prefixes {
+            names.formUnion(declaredAppNames(inCaskDirectory: prefix.appendingPathComponent("Caskroom").appendingPathComponent(cask)))
+        }
+        return names
+    }
+
+    private static func declaredAppNames(inCaskDirectory cask: URL) -> Set<String> {
+        let metadata = cask.appendingPathComponent(".metadata")
+        guard let files = FileManager.default.enumerator(at: metadata, includingPropertiesForKeys: [.fileSizeKey]) else { return [] }
+        var names = Set<String>()
+        for case let file as URL in files where ["json", "rb"].contains(file.pathExtension) {
+            guard (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max < 2_000_000,
+                  let data = try? Data(contentsOf: file) else { continue }
+            names.formUnion(declaredAppNames(in: data, pathExtension: file.pathExtension))
         }
         return names
     }

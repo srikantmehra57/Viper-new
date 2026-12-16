@@ -18,44 +18,39 @@ struct CleanupReviewList: View {
             }
             if let kept = state.report?.kept, !kept.isEmpty {
                 Disclosure("Kept (\(kept.count)) — found, but not offered") {
-                    VStack(alignment: .leading, spacing: 10) {
+                    ListCard {
                         ForEach(kept) { item in
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(displayPath(item.url)).font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                                    Text(item.reason).font(.system(size: 11)).foregroundStyle(Palette.muted)
-                                }
+                            HStack(spacing: 12) {
+                                RowText(title: displayPath(item.url), subtitle: item.reason)
                                 Spacer()
-                                Button { model.reveal(item.url) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(IconButtonStyle()).help("Reveal in Finder")
+                                Button { model.reveal(item.url) } label: { Image(systemName: "arrow.up.right.square") }
+                                    .buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Reveal in Finder")
+                                    .accessibilityLabel("Reveal \(item.url.lastPathComponent) in Finder")
                             }
+                            .listRow()
                         }
                     }.padding(.top, 8)
-                }.font(.system(size: 12))
+                }.font(.captionText)
             }
         }
     }
 
     private func section(_ kind: RemovalKind, items: [RemovalItem], state: CleanupState) -> some View {
         let allSelected = items.allSatisfy { state.selection.contains($0.id) }
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(kind.rawValue.uppercased()).font(.system(size: 10, weight: .bold, design: .monospaced)).tracking(1.2).foregroundStyle(Palette.ink.opacity(0.9))
-                Text("\(items.count) · \(bytes(items.reduce(0) { $0 + ($1.size ?? 0) }))").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
-                Spacer()
-                Button(allSelected ? "Clear" : "Select all") { model.setCleanupItems(target, items, selected: !allSelected) }
-                    .buttonStyle(LinkButtonStyle()).disabled(state.working)
-            }.padding(.bottom, 8)
+        return ListSection(kind.rawValue, detail: "\(items.count) · \(bytes(items.reduce(0) { $0 + ($1.size ?? 0) }))") {
+            Button(allSelected ? "Deselect all" : "Select all") { model.setCleanupItems(target, items, selected: !allSelected) }
+                .buttonStyle(ViperButtonStyle(.secondary, compact: true)).disabled(state.working)
+        } content: {
             LazyVStack(spacing: 0) {
                 ForEach(items) { item in
                     RemovalRow(item: item, selected: state.selection.contains(item.id)) { model.toggleCleanupItem(target, item) } reveal: { model.reveal(item.url) }
-                    if item.id != items.last?.id { GlowDivider().padding(.horizontal, 12) }
                 }
-            }.glassPanel()
+            }
         }
     }
 }
 
-/// The primary action with its confirmation.
+/// The primary action for a list of selected items, with its confirmation.
 struct CleanupActionBar: View {
     @EnvironmentObject private var model: AppModel
     @State private var confirming = false
@@ -67,22 +62,22 @@ struct CleanupActionBar: View {
 
     var body: some View {
         let working = model.cleanupState(target).working
-        Card(color: Palette.mint) {
-            HStack(spacing: 14) {
-                Image(systemName: "sparkles").font(.system(size: 18)).frame(width: 44, height: 44).glowTile(Palette.mint, radius: 12)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(working ? model.cleanupState(target).progress : "\(count) selected · \(bytes(size))").font(.cardTitle)
-                        .contentTransition(.numericText()).animation(Motion.snappy, value: count)
-                    Text("Items go to the Trash, so you can put them back. Space is freed when the Trash is emptied.")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                }
-                Spacer()
-                if working { ScanPulse() }
-                Button { confirming = true } label: { Label("Move \(count) to Trash", systemImage: "trash") }
-                    .buttonStyle(GlowButtonStyle(.danger))
-                    .disabled(count == 0 || working || model.maintenanceBusy || model.installing)
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(working ? model.cleanupState(target).progress : (count == 0 ? "Nothing selected" : "\(count) selected · \(bytes(size))"))
+                    .font(.switzer(size: 15, weight: .semibold)).monospacedDigit()
+                    .contentTransition(.numericText()).animation(Motion.snappy, value: count)
+                Text("Selected items move to the Trash, so you can put them back.")
+                    .font(.captionText).foregroundStyle(Palette.muted)
             }
+            Spacer(minLength: 12)
+            if working { ScanPulse() }
+            Button { confirming = true } label: { Label("Move to Trash", systemImage: "trash") }
+                .buttonStyle(ViperButtonStyle())
+                .disabled(count == 0 || working || model.maintenanceBusy || model.installing)
         }
+        .padding(.horizontal, 20).padding(.vertical, 16)
+        .background(TileSurface(highlighted: count > 0, radius: PageMetrics.cardRadius))
         .confirmationDialog("Move \(count) item\(count == 1 ? "" : "s") to the Trash?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive, action: action)
             Button("Cancel", role: .cancel) {}
@@ -101,38 +96,55 @@ struct CleanupResultCard: View {
         let removed = state.outcomes.filter { $0.result.succeeded && !$0.restored }
         let restored = state.outcomes.filter(\.restored)
         let problems = state.outcomes.filter { !$0.result.succeeded }
-        Card(color: problems.isEmpty ? Palette.mint : Palette.yellow) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(restored.count > 0 && removed.isEmpty ? "Put back \(restored.count) item\(restored.count == 1 ? "" : "s")."
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                RowGlyph(symbol: problems.isEmpty ? "checkmark" : "exclamationmark", size: 34, tint: problems.isEmpty ? Palette.mint : Palette.yellow)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(restored.count > 0 && removed.isEmpty ? "Put back \(restored.count) item\(restored.count == 1 ? "" : "s")"
                          : "Moved \(removed.count) item\(removed.count == 1 ? "" : "s") to the Trash · \(bytes(removed.reduce(0) { $0 + ($1.item.size ?? 0) }))")
-                        .font(.cardTitle)
-                    Text(problems.isEmpty ? "Empty the Trash to free the space." : "\(problems.count) item\(problems.count == 1 ? " was" : "s were") left alone. Details below.")
-                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                        .font(.switzer(size: 14, weight: .semibold))
+                    Text(problems.isEmpty ? "Empty the Trash to free the space." : "\(problems.count) item\(problems.count == 1 ? " was" : "s were") left alone.")
+                        .font(.captionText).foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 if state.canPutBack {
                     Button { model.putBackCleanup(target) } label: { Label("Put back", systemImage: "arrow.uturn.backward") }
-                        .buttonStyle(GlowButtonStyle(.secondary))
+                        .buttonStyle(ViperButtonStyle(.secondary, compact: true))
                         .disabled(model.maintenanceBusy || model.installing)
                 }
-                Button("Done") { model.dismissCleanupResult(target) }.buttonStyle(GlowButtonStyle(.secondary))
+                Button("Done") { model.dismissCleanupResult(target) }.buttonStyle(ViperButtonStyle(.secondary, compact: true))
             }
-            if !problems.isEmpty {
-                ForEach(problems) { outcome in
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.yellow).frame(width: 16)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(outcome.item.url.lastPathComponent).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                            if case .skipped(let reason) = outcome.result { Text(reason).font(.system(size: 11)).foregroundStyle(Palette.muted) }
-                            if case .failed(let reason) = outcome.result { Text(reason).font(.system(size: 11)).foregroundStyle(Palette.muted) }
-                        }
-                        Spacer()
-                        Button { model.reveal(outcome.item.url) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(IconButtonStyle()).help("Reveal in Finder")
+            .padding(.horizontal, 18).padding(.vertical, 14)
+            ForEach(problems) { outcome in
+                HStack(alignment: .top, spacing: 12) {
+                    Circle().fill(Palette.yellow).frame(width: 6, height: 6).padding(.top, 5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(outcome.item.url.lastPathComponent).font(.switzer(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                        if case .skipped(let reason) = outcome.result { Text(reason).font(.captionText).foregroundStyle(Palette.muted) }
+                        if case .failed(let reason) = outcome.result { Text(reason).font(.captionText).foregroundStyle(Palette.muted) }
                     }
+                    Spacer()
+                    Button { model.reveal(outcome.item.url) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(ViperButtonStyle(.secondary, symbolOnly: true)).help("Reveal in Finder")
                 }
+                .listRow()
             }
         }
+        .background(TileSurface(radius: PageMetrics.cardRadius))
+        .clipShape(RoundedRectangle(cornerRadius: PageMetrics.cardRadius, style: .continuous))
     }
 }
 
+/// Keep status messages readable even without color.
+struct NoticeLine: View {
+    let text: String
+    var color: Color = Palette.yellow
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: color == Palette.yellow ? "exclamationmark.triangle" : color == Palette.mint ? "checkmark.circle" : "info.circle").foregroundStyle(color)
+            Text(text).font(.copy).foregroundStyle(Palette.ink.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .noticeBackground(color)
+    }
+}

@@ -46,18 +46,18 @@ public enum CommandLineInventory {
         let npm = npm ?? PackageRuntime.detect(.npm)
         var packages: [CommandLinePackage] = []
         var checks: [SourceCheck] = []
-        if homebrew.isEmpty { checks.append(.init(name: "Homebrew", detail: "Not installed in a supported location.", succeeded: true)) }
+        if homebrew.isEmpty { checks.append(.init(target: .init(source: .homebrew, identifier: nil, name: "Homebrew"), detail: "Not installed in a supported location.", succeeded: true)) }
         for runtime in homebrew {
             try Task.checkCancellation()
             do {
                 let output = try await CommandRunner.run(runtime.executable, arguments: ["info", "--json=v2", "--installed"], timeout: 90)
                 guard output.status == 0 else { throw CommandError.failed }
                 packages += try parseBrewInstalled(output.data, runtime: runtime)
-                checks.append(.init(name: runtime.label, detail: "Read installed formulae and casks without an app bundle.", succeeded: true))
+                checks.append(.init(target: runtime.updateCheckTarget, detail: "Read installed formulae and casks without an app bundle.", succeeded: true))
             } catch is CancellationError { throw CancellationError() }
-            catch { checks.append(.init(name: runtime.label, detail: "Installed formulae couldn’t be read, so they aren’t listed.", succeeded: false)) }
+            catch { checks.append(.init(target: runtime.updateCheckTarget, detail: "Installed formulae couldn’t be read, so they aren’t listed.", succeeded: false)) }
         }
-        if npm.isEmpty { checks.append(.init(name: "npm", detail: "Not found in supported global, Volta, or nvm locations.", succeeded: true)) }
+        if npm.isEmpty { checks.append(.init(target: .init(source: .npm, identifier: nil, name: "npm"), detail: "Not found in supported global, Volta, or nvm locations.", succeeded: true)) }
         for runtime in npm {
             try Task.checkCancellation()
             do {
@@ -65,9 +65,9 @@ public enum CommandLineInventory {
                 // npm exits 1 for some tree problems while still printing valid JSON.
                 guard [0, 1].contains(output.status) else { throw CommandError.failed }
                 packages += try parseNpmInstalled(output.data, runtime: runtime)
-                checks.append(.init(name: runtime.label, detail: "Read top-level global packages in this runtime. Project dependencies are excluded.", succeeded: true))
+                checks.append(.init(target: runtime.updateCheckTarget, detail: "Read top-level global packages in this runtime. Project dependencies are excluded.", succeeded: true))
             } catch is CancellationError { throw CancellationError() }
-            catch { checks.append(.init(name: runtime.label, detail: "Global packages couldn’t be read, so they aren’t listed.", succeeded: false)) }
+            catch { checks.append(.init(target: runtime.updateCheckTarget, detail: "Global packages couldn’t be read, so they aren’t listed.", succeeded: false)) }
         }
         return .init(packages: packages.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, checks: checks)
     }

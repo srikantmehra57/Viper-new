@@ -33,12 +33,28 @@ public enum StorageCategory: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct StorageFile: Identifiable, Sendable {
+public struct StorageFile: Identifiable, Equatable, Sendable {
     public var id: String { url.path }
     public let url: URL
     public let logicalBytes: Int64
     public let allocatedBytes: Int64
     public let category: StorageCategory
+    /// Captured with the scan's sizes. A missing identity never permits cleanup.
+    public let identity: FileIdentity?
+    /// When the contents last changed, from the scan's `lstat`. Nil when the file system did not record a modification time.
+    public let modified: Date?
+    /// When the file system last recorded a read. Nil when that time is unknown. Never copied from `modified`.
+    public let opened: Date?
+
+    public init(url: URL, logicalBytes: Int64, allocatedBytes: Int64, category: StorageCategory, identity: FileIdentity? = nil, modified: Date? = nil, opened: Date? = nil) {
+        self.url = url
+        self.logicalBytes = logicalBytes
+        self.allocatedBytes = allocatedBytes
+        self.category = category
+        self.identity = identity
+        self.modified = modified ?? identity?.modificationDate
+        self.opened = opened
+    }
 }
 
 public struct ScanProgress: Sendable {
@@ -79,6 +95,8 @@ public struct ScanResult: Sendable {
     public let allocatedBytes: Int64
     public let categories: [StorageCategory: Int64]
     public let largestFiles: [StorageFile]
+    /// Oldest retained files of at least `StorageFileList.oldCandidateMinimum` bytes, with a known modification date.
+    public let oldestFiles: [StorageFile]
     public let largestRootFiles: [StorageFile]
     /// Allocated totals for each immediate subfolder of the scan root, largest first.
     public let largestFolders: [FolderTotal]
@@ -108,6 +126,33 @@ public struct ScanResult: Sendable {
                                         url: nil, kind: .remaining, files: remainingFiles, allocatedBytes: remainingBytes))
         }
         return items
+    }
+
+    /// Largest and old files, each path once, in that order. Cleanup uses this so an old file that is not also one of the largest is still the file that was scanned.
+    public var cleanupCandidates: [StorageFile] {
+        var seen = Set<String>()
+        return (largestFiles + oldestFiles).filter { seen.insert($0.id).inserted }
+    }
+
+    public init(root: URL, completedAt: Date, files: Int, logicalBytes: Int64, allocatedBytes: Int64, categories: [StorageCategory: Int64],
+                largestFiles: [StorageFile], largestRootFiles: [StorageFile], largestFolders: [FolderTotal], skippedLinks: Int, skippedCloudItems: Int,
+                duplicateHardLinks: Int, unreadableCount: Int, unreadableExamples: [String], omittedVolumes: Int, oldestFiles: [StorageFile] = []) {
+        self.root = root
+        self.completedAt = completedAt
+        self.files = files
+        self.logicalBytes = logicalBytes
+        self.allocatedBytes = allocatedBytes
+        self.categories = categories
+        self.largestFiles = largestFiles
+        self.oldestFiles = oldestFiles
+        self.largestRootFiles = largestRootFiles
+        self.largestFolders = largestFolders
+        self.skippedLinks = skippedLinks
+        self.skippedCloudItems = skippedCloudItems
+        self.duplicateHardLinks = duplicateHardLinks
+        self.unreadableCount = unreadableCount
+        self.unreadableExamples = unreadableExamples
+        self.omittedVolumes = omittedVolumes
     }
 
     public var summary: StoredScanSummary {

@@ -70,9 +70,11 @@ final class CleanupTests: XCTestCase {
         XCTAssertNil(byName["com.apple.Safari"], "macOS caches are skipped")
         XCTAssertEqual(byName["Tool"]?.kind, .logs)
         XCTAssertEqual(byName["App-abc"]?.kind, .developer)
+        XCTAssertTrue(byName["App-abc"]?.selectedByDefault == true)
         XCTAssertFalse(byName["17.0"]!.selectedByDefault, "Slow-to-rebuild device symbols are not preselected")
         XCTAssertTrue(byName["_cacache"]?.selectedByDefault == true)
         XCTAssertEqual(byName["old-download.part"]?.kind, .temporary)
+        XCTAssertTrue(byName["old-download.part"]?.selectedByDefault == true)
         XCTAssertNil(byName["fresh.part"], "Recent temporary files may be in use")
         XCTAssertNil(byName["viper-process-1"])
         let parents = JunkScanner.allowedParents(home: home, temporaryDirectory: temp)
@@ -165,7 +167,7 @@ final class CleanupTests: XCTestCase {
     func testStorageCleanupBlocksAppsAndProtectedLocationsAndChangedFiles() throws {
         let movie = try make("Movies/big.mov", bytes: 8192)
         let size = try XCTUnwrap(StorageCleanup.currentAllocatedBytes(movie))
-        let file = StorageFile(url: movie, logicalBytes: 8192, allocatedBytes: size, category: .video)
+        let file = StorageFile(url: movie, logicalBytes: 8192, allocatedBytes: size, category: .video, identity: FileIdentity.read(movie))
         XCTAssertNotNil(StorageCleanup.item(for: file, home: home))
         XCTAssertNotNil(StorageCleanup.blockedReason(home.appendingPathComponent("Applications/Editor.app/Contents/big.bin"), home: home))
         XCTAssertNotNil(StorageCleanup.blockedReason(home.appendingPathComponent("Library/Mail/data"), home: home))
@@ -189,6 +191,100 @@ final class CleanupTests: XCTestCase {
         XCTAssertFalse(PackageProvider.versionMatches("1.3", "1.1, 1.2"))
     }
 
+    func testStorageScanIdentityRejectsSameSizeReplacementAndInPlaceEdit() async throws {
+        let movie = try make("Movies/big.mov", bytes: 8192)
+        let scan = try await StorageScanner.scan(root: home)
+        let file = try XCTUnwrap(scan.largestFiles.first { $0.url.lastPathComponent == "big.mov" })
+        XCTAssertEqual(file.identity, FileIdentity.read(movie))
+        XCTAssertNotNil(StorageCleanup.item(for: file, home: home))
+
+        // Keep the old inode alive, then replace the path with the same byte/allocation sizes.
+        try manager.moveItem(at: movie, to: movie.appendingPathExtension("old"))
+        try Data(repeating: 8, count: 8192).write(to: movie)
+        XCTAssertEqual(StorageCleanup.currentAllocatedBytes(movie), file.allocatedBytes)
+        XCTAssertNil(StorageCleanup.item(for: file, home: home))
+
+        let rescan = try await StorageScanner.scan(root: home)
+        let edited = try XCTUnwrap(rescan.largestFiles.first { $0.url.lastPathComponent == "big.mov" })
+        let handle = try FileHandle(forWritingTo: movie)
+        try handle.write(contentsOf: Data(repeating: 9, count: 8192))
+        try handle.close()
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 123)], ofItemAtPath: movie.path)
+        XCTAssertEqual(StorageCleanup.currentAllocatedBytes(movie), edited.allocatedBytes)
+        XCTAssertNil(StorageCleanup.item(for: edited, home: home))
+    }
+
+    func testStorageCleanupRequiresScanIdentity() throws {
+        let movie = try make("Movies/big.mov")
+        let file = StorageFile(url: movie, logicalBytes: 4096, allocatedBytes: try XCTUnwrap(StorageCleanup.currentAllocatedBytes(movie)), category: .video)
+        XCTAssertNil(StorageCleanup.item(for: file, home: home))
+    }
+
+    func testIncompleteAppInventoryKeepsOrdinaryAndSharedLeftovers() throws {
+        try make("Library/Caches/com.gone.app/data")
+        try make("Library/Group Containers/group.com.gone.shared/data")
+        let library = home.appendingPathComponent("Library")
+        let inaccessible = home.appendingPathComponent("Applications").path
+        let report = try LeftoverScanner.scan(library: library, installedIdentifiers: [], unavailableApplicationFolders: [inaccessible])
+        XCTAssertTrue(report.inventoryIncomplete)
+        XCTAssertEqual(report.unavailable, [inaccessible])
+        XCTAssertTrue(report.items.isEmpty, "Unknown app ownership must never produce selectable leftovers")
+        XCTAssertEqual(report.kept.count, 2)
+        XCTAssertTrue(report.kept.allSatisfy { $0.reason.contains("ownership") })
+        let legacyFlag = try LeftoverScanner.scan(library: library, installedIdentifiers: [], inventoryIncomplete: true)
+        XCTAssertTrue(legacyFlag.items.isEmpty)
+        XCTAssertTrue(legacyFlag.inventoryIncomplete)
+    }
+
+    func testLeftoverExecutionRequiresCompleteInventoryAndRechecksGroupOwnership() throws {
+        try make("Library/Caches/com.gone.app/data")
+        try make("Library/Group Containers/group.com.gone.shared/data")
+        let library = home.appendingPathComponent("Library")
+        let report = try LeftoverScanner.scan(library: library, installedIdentifiers: [])
+        XCTAssertEqual(report.items.count, 2)
+        let complete = AppInventoryResult(applications: [], searchedFolders: [], unavailableFolders: [])
+        let incomplete = AppInventoryResult(applications: [], searchedFolders: [], unavailableFolders: ["/Applications"])
+        for item in report.items {
+            XCTAssertNil(LeftoverScanner.revalidationBlocker(item, library: library, inventory: complete, isKnownApp: { _ in false }))
+            XCTAssertNotNil(LeftoverScanner.revalidationBlocker(item, library: library, inventory: nil, isKnownApp: { _ in false }))
+            XCTAssertNotNil(LeftoverScanner.revalidationBlocker(item, library: library, inventory: incomplete, isKnownApp: { _ in false }))
+        }
+        let owner = InstalledApplication(name: "Returned app", bundleIdentifier: "com.other.app", version: "1", url: home.appendingPathComponent("Applications/Other.app"), isSystem: false, isAppStore: false, applicationGroups: ["group.com.gone.shared"])
+        let owned = AppInventoryResult(applications: [owner], searchedFolders: [], unavailableFolders: [])
+        let group = try XCTUnwrap(report.items.first { $0.url.lastPathComponent == "group.com.gone.shared" })
+        XCTAssertNotNil(LeftoverScanner.revalidationBlocker(group, library: library, inventory: owned, isKnownApp: { _ in false }))
+        let cache = try XCTUnwrap(report.items.first { $0.kind == .caches })
+        XCTAssertNotNil(LeftoverScanner.revalidationBlocker(cache, library: library, inventory: complete, runningIdentifiers: ["com.gone.app"], isKnownApp: { _ in false }))
+        XCTAssertNotNil(LeftoverScanner.revalidationBlocker(cache, library: library, inventory: complete, isKnownApp: { $0 == "com.gone.app" }))
+    }
+
+    func testCleanupRechecksIdentityAfterOwnershipCheck() async throws {
+        let folder = try make("Library/Caches/com.gone.app/data").deletingLastPathComponent()
+        let report = try LeftoverScanner.scan(library: home.appendingPathComponent("Library"), installedIdentifiers: [])
+        let outcomes = await CleanupExecutor.trash(report.items, isAllowed: { item in
+            try! FileManager.default.moveItem(at: item.url, to: item.url.appendingPathExtension("old"))
+            try! FileManager.default.createDirectory(at: item.url, withIntermediateDirectories: true)
+            return nil
+        }, trash: { _ in XCTFail("The replaced directory must not move"); return nil })
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertFalse(outcomes[0].result.succeeded)
+        XCTAssertTrue(manager.fileExists(atPath: folder.path))
+    }
+
+    func testCleanupRechecksSafetySwitchAfterOwnershipCheck() async throws {
+        actor Switch {
+            var allowed = true
+            func disable() { allowed = false }
+        }
+        let safety = Switch()
+        try make("Library/Caches/com.gone.app/data")
+        let report = try LeftoverScanner.scan(library: home.appendingPathComponent("Library"), installedIdentifiers: [])
+        let outcomes = await CleanupExecutor.trash(report.items, isAllowed: { _ in await safety.disable(); return nil },
+            mayContinue: { await safety.allowed }, trash: { _ in XCTFail("Safety was disabled during ownership validation"); return nil })
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertFalse(outcomes[0].result.succeeded)
+    }
+
     func testBrewDependenciesReadsFormulaeAndCasks() {
         let data = Data(#"{"formulae":[{"name":"node","dependencies":["brotli","simdutf"]}],"casks":[{"token":"gcloud-cli","depends_on":{"formula":["python@3.13"],"cask":["docker"]}},{"token":"plain","depends_on":{}}]}"#.utf8)
         XCTAssertEqual(UpdateChecker.parseBrewDependencies(data), ["node": ["brotli", "simdutf"], "gcloud-cli": ["python@3.13", "docker"], "plain": []])
@@ -199,5 +295,89 @@ final class CleanupTests: XCTestCase {
         XCTAssertNil(PermissionReset.arguments(bundleIdentifier: "All"))
         XCTAssertNil(PermissionReset.arguments(bundleIdentifier: "com.vendor.app; rm"))
         XCTAssertNil(PermissionReset.arguments(bundleIdentifier: "-h"))
+    }
+
+    func testGoogleAndroidStudioScannedSeparatelyWithoutTouchingChrome() throws {
+        try make("Library/Caches/Google/AndroidStudio2024.2/cache.bin")
+        try make("Library/Caches/Google/Chrome/cache.bin")
+        let temp = try make("tmp", directory: true)
+        let withoutApps = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: [], runningNames: []))
+        let names = Set(withoutApps.items.map(\.url.lastPathComponent))
+        XCTAssertEqual(names, ["AndroidStudio2024.2"])
+        let studio = try XCTUnwrap(withoutApps.items.first)
+        XCTAssertFalse(studio.selectedByDefault)
+        XCTAssertTrue(JunkScanner.allowedParents(home: home, temporaryDirectory: temp).contains(studio.parentPath))
+
+        let withChromeOpen = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: ["com.google.Chrome"], runningNames: ["Google Chrome"]))
+        XCTAssertEqual(withChromeOpen.items.map(\.url.lastPathComponent), ["AndroidStudio2024.2"])
+
+        let withStudioOpen = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: ["com.google.android.studio"], runningNames: ["Android Studio"], displayNames: ["com.google.android.studio": "Android Studio"]))
+        XCTAssertTrue(withStudioOpen.items.isEmpty)
+        XCTAssertTrue(withStudioOpen.kept.contains { $0.url.lastPathComponent == "AndroidStudio2024.2" })
+    }
+
+    func testLogsExcludeAppleAndViperEntries() throws {
+        try make("Library/Logs/com.apple.CoreSimulator/sim.log")
+        try make("Library/Logs/Viper/viper.log")
+        try make("Library/Logs/com.vendor.app/app.log")
+        let temp = try make("tmp", directory: true)
+        let report = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: [], runningNames: []))
+        XCTAssertEqual(report.items.map(\.url.lastPathComponent), ["com.vendor.app"])
+    }
+
+    func testRunningOwnerUsesWordBoundariesWithoutFalsePositives() {
+        XCTAssertNil(JunkScanner.runningOwner(name: "mailchimp", identifiers: ["com.apple.mail"], names: ["mail"], displayNames: ["mail": "Mail"]))
+        XCTAssertEqual(JunkScanner.runningOwner(name: "Mail-cache", identifiers: [], names: ["mail"], displayNames: ["mail": "Mail"]), "Mail")
+        XCTAssertEqual(JunkScanner.runningOwner(name: "MailLogs", identifiers: [], names: ["mail"], displayNames: ["mail": "Mail"]), "Mail")
+        XCTAssertEqual(JunkScanner.runningOwner(name: "BraveSoftware", identifiers: [], names: ["brave browser"], displayNames: [:]), "brave browser")
+    }
+
+    func testXcodeAndSimulatorGuardCoreSimulatorAndDeviceSupport() throws {
+        try make("Library/Developer/Xcode/iOS DeviceSupport/18.0/symbols")
+        try make("Library/Developer/CoreSimulator/Caches/dyld")
+        let temp = try make("tmp", directory: true)
+
+        let simOpen = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: ["com.apple.iphonesimulator"], runningNames: ["Simulator"]))
+        XCTAssertTrue(simOpen.items.isEmpty)
+        XCTAssertEqual(Set(simOpen.kept.map(\.url.lastPathComponent)), ["18.0", "dyld"])
+
+        let xcodeOpen = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: ["com.apple.dt.Xcode"], runningNames: ["Xcode"]))
+        XCTAssertTrue(xcodeOpen.items.isEmpty)
+        XCTAssertEqual(Set(xcodeOpen.kept.map(\.url.lastPathComponent)), ["18.0", "dyld"])
+
+        let idle = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: [], runningNames: []))
+        XCTAssertEqual(Set(idle.items.map(\.url.lastPathComponent)), ["18.0", "dyld"])
+    }
+
+    func testTooManyEntriesMovesFolderToKeptInJunkAndLeftovers() throws {
+        for index in 1...8 {
+            try make("Library/Caches/com.huge.cache/file-\(index)")
+        }
+        let temp = try make("tmp", directory: true)
+        let junk = try JunkScanner.scan(.init(home: home, temporaryDirectory: temp, runningIdentifiers: [], runningNames: [], signatureLimit: 4))
+        XCTAssertTrue(junk.items.isEmpty)
+        XCTAssertEqual(junk.kept.map(\.url.lastPathComponent), ["com.huge.cache"])
+        XCTAssertTrue(junk.kept.first?.reason.contains("Too many items to verify safely (>200,000)") == true)
+
+        let leftovers = try LeftoverScanner.scan(library: home.appendingPathComponent("Library"), installedIdentifiers: [], signatureLimit: 4)
+        XCTAssertTrue(leftovers.items.isEmpty)
+        XCTAssertEqual(leftovers.kept.map(\.url.lastPathComponent), ["com.huge.cache"])
+        XCTAssertTrue(leftovers.kept.first?.reason.contains("Too many items to verify safely (>200,000)") == true)
+    }
+
+    func testOpenFilesSnapshotDetectsOpenFilesAndRejectsPrefixSiblings() throws {
+        let file = try make("Library/Caches/Folder/blob")
+        let folder = file.deletingLastPathComponent()
+        let siblingFile = try make("Library/Caches/Folder2/blob")
+        let siblingFolder = siblingFile.deletingLastPathComponent()
+        let handle = try FileHandle(forReadingFrom: file)
+        let openSnapshot = OpenFiles.captureSnapshot()
+        XCTAssertTrue(openSnapshot.isInUse(file))
+        XCTAssertTrue(openSnapshot.isInUse(folder))
+        XCTAssertFalse(openSnapshot.isInUse(siblingFolder))
+        try handle.close()
+        let closedSnapshot = OpenFiles.captureSnapshot()
+        XCTAssertFalse(closedSnapshot.isInUse(file))
+        XCTAssertFalse(closedSnapshot.isInUse(folder))
     }
 }

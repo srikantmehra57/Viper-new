@@ -28,6 +28,14 @@ public struct InstallJournalEntry: Codable, Identifiable, Sendable {
 }
 
 public enum InstallJournal {
+    /// Packages updated on the most recent day any update succeeded, newest first, one row per package.
+    public static func lastUpdated(_ entries: [InstallJournalEntry], calendar: Calendar = .current) -> [InstallJournalEntry] {
+        let updated = entries.filter { $0.appID.hasPrefix("update:") && $0.outcome == "Updated" }.sorted { $0.date > $1.date }
+        guard let latest = updated.first else { return [] }
+        var seen = Set<String>()
+        return updated.filter { calendar.isDate($0.date, inSameDayAs: latest.date) && seen.insert($0.source + ":" + $0.runtime + ":" + $0.package).inserted }
+    }
+
     public static func load(from url: URL) -> [InstallJournalEntry] {
         guard let data = try? Data(contentsOf: url), let entries = try? decoder.decode([InstallJournalEntry].self, from: data) else { return [] }
         return entries

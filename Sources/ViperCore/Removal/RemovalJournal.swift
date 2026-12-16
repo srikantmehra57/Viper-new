@@ -6,19 +6,35 @@ public struct RemovalJournalEntry: Codable, Identifiable, Sendable {
         public let kind: String
         public let outcome: String
         public let trashPath: String?
+        public let trashIdentity: FileIdentity?
         public let detail: String
+
+        public init(path: String, kind: String, outcome: String, trashPath: String?, detail: String, trashIdentity: FileIdentity? = nil) {
+            self.path = path
+            self.kind = kind
+            self.outcome = outcome
+            self.trashPath = trashPath
+            self.trashIdentity = trashIdentity
+            self.detail = detail
+        }
     }
     public var id = UUID()
     public let date: Date
     public let name: String
     public let items: [Item]
 
+    public init(date: Date = Date(), name: String, items: [Item]) {
+        self.date = date
+        self.name = name
+        self.items = items
+    }
+
     public init(date: Date = Date(), name: String, outcomes: [RemovalOutcome]) {
         self.date = date
         self.name = name
         items = outcomes.map { outcome in
             switch outcome.result {
-            case .removed(let trash): return .init(path: outcome.item.url.path, kind: outcome.item.kind.rawValue, outcome: outcome.restored ? "Put back" : "Removed", trashPath: trash?.path, detail: "")
+            case .removed(let trash): return .init(path: outcome.item.url.path, kind: outcome.item.kind.rawValue, outcome: outcome.restored ? "Put back" : "Removed", trashPath: trash?.path, detail: "", trashIdentity: outcome.trashIdentity)
             case .skipped(let reason): return .init(path: outcome.item.url.path, kind: outcome.item.kind.rawValue, outcome: "Skipped", trashPath: nil, detail: reason)
             case .failed(let reason): return .init(path: outcome.item.url.path, kind: outcome.item.kind.rawValue, outcome: "Failed", trashPath: nil, detail: reason)
             }
@@ -34,6 +50,7 @@ public enum RemovalJournal {
 
     public static func append(_ entry: RemovalJournalEntry, to url: URL, limit: Int = 100) throws {
         let entries = try JournalStore.existingArray(RemovalJournalEntry.self, from: url)
+        guard !entries.contains(where: { $0.id == entry.id }) else { return }
         try InstallJournal.write(Array((entries + [entry]).suffix(limit)), to: url)
     }
 }
@@ -47,6 +64,7 @@ public struct RemovalTransaction: Codable, Identifiable, Sendable {
         public let identity: FileIdentity?
         public var outcome: String?
         public var trashPath: String?
+        public var trashIdentity: FileIdentity?
         public var detail: String?
     }
 
@@ -95,6 +113,7 @@ public enum RemovalTransactionJournal {
 public actor RemovalTransactionRecorder {
     private let url: URL
     private var transaction: RemovalTransaction
+    private var recordingFailed = false
 
     public init(name: String, items: [RemovalItem], url: URL) throws {
         self.url = url
@@ -108,6 +127,7 @@ public actor RemovalTransactionRecorder {
         case .removed(let trashURL):
             transaction.targets[index].outcome = "Removed"
             transaction.targets[index].trashPath = trashURL?.path
+            transaction.targets[index].trashIdentity = outcome.trashIdentity
             transaction.targets[index].detail = nil
         case .skipped(let reason):
             transaction.targets[index].outcome = "Skipped"
@@ -117,10 +137,24 @@ public actor RemovalTransactionRecorder {
             transaction.targets[index].detail = reason
         }
         transaction.updatedAt = Date()
-        try RemovalTransactionJournal.write(transaction, to: url)
+        do { try RemovalTransactionJournal.write(transaction, to: url) }
+        catch { recordingFailed = true; throw error }
     }
 
-    public func complete() throws {
+    public func complete(history: URL? = nil) throws {
+        guard !recordingFailed, transaction.targets.allSatisfy({ $0.outcome != nil }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if let history {
+            // A failed append leaves the plan recoverable. The shared ID also
+            // identifies a committed entry if we stop before the final write.
+            var entry = RemovalJournalEntry(name: transaction.name, items: transaction.targets.map {
+                .init(path: $0.path, kind: $0.kind, outcome: $0.outcome ?? "Interrupted",
+                      trashPath: $0.trashPath, detail: $0.detail ?? "", trashIdentity: $0.trashIdentity)
+            })
+            entry.id = transaction.id
+            try RemovalJournal.append(entry, to: history)
+        }
         transaction.state = .completed
         transaction.updatedAt = Date()
         try RemovalTransactionJournal.write(transaction, to: url)

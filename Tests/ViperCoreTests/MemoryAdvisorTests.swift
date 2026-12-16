@@ -323,4 +323,14 @@ final class MemoryAdvisorTests: XCTestCase {
         XCTAssertTrue(processes.allSatisfy { $0.uid == getuid() })
         XCTAssertNotNil(ProcessInventory.identity(of: getpid()))
     }
+
+    func testMemoryFormattingUsesBinaryMemoryUnitsAndSystemMemoryIsOptional() throws {
+        let gib: UInt64 = 1 << 30
+        XCTAssertEqual(MemoryAdvisor.memoryString(gib), ByteCountFormatter.string(fromByteCount: Int64(gib), countStyle: .memory))
+        XCTAssertNotEqual(MemoryAdvisor.memoryString(gib), ByteCountFormatter.string(fromByteCount: Int64(gib), countStyle: .file))
+        let status: MemoryStatus? = SystemMemory.read()
+        let unwrapped = try XCTUnwrap(status)
+        XCTAssertGreaterThan(unwrapped.total, 0)
+        XCTAssertGreaterThan(unwrapped.used, 0)
+    }
 }

@@ -1,6 +1,6 @@
 import AppKit
 
-// Render the existing V mark as a native application icon at every macOS icon size.
+// Render the folded V mark as a native application icon at every macOS icon size.
 let directory = URL(fileURLWithPath: ".build/Viper.iconset", isDirectory: true)
 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 for size in [16, 32, 128, 256, 512] {
@@ -11,19 +11,50 @@ for size in [16, 32, 128, 256, 512] {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         context.cgContext.scaleBy(x: CGFloat(pixels) / 1024, y: CGFloat(pixels) / 1024)
-        let shadow = NSBezierPath(roundedRect: NSRect(x: 99, y: 75, width: 850, height: 850), xRadius: 185, yRadius: 185)
-        NSColor(srgbRed: 0.12, green: 0.15, blue: 0.12, alpha: 1).setFill()
-        shadow.fill()
-        let tile = NSBezierPath(roundedRect: NSRect(x: 74, y: 110, width: 840, height: 840), xRadius: 180, yRadius: 180)
-        NSColor(srgbRed: 0.81, green: 0.94, blue: 0.81, alpha: 1).setFill()
+        let frame = NSRect(x: 100, y: 100, width: 824, height: 824)
+        let tile = NSBezierPath(roundedRect: frame, xRadius: 184, yRadius: 184)
+        let cg = context.cgContext
+        cg.saveGState()
+        cg.setShadow(offset: CGSize(width: 0, height: -14), blur: 22,
+                     color: NSColor.black.withAlphaComponent(0.28).cgColor)
+        NSColor.black.setFill()
         tile.fill()
-        NSColor(srgbRed: 0.13, green: 0.16, blue: 0.13, alpha: 1).setStroke()
-        tile.lineWidth = 24
+        cg.restoreGState()
+
+        tile.addClip()
+        NSGradient(starting: NSColor(white: 0.145, alpha: 1), ending: NSColor(white: 0.025, alpha: 1))!
+            .draw(in: frame, angle: -90)
+        let blue = NSColor(srgbRed: 0.22, green: 0.53, blue: 1, alpha: 1)
+        let glow = NSGradient(colors: [NSColor(srgbRed: 0.78, green: 0.89, blue: 1, alpha: 1),
+                                       blue.withAlphaComponent(0.96), blue.withAlphaComponent(0.27),
+                                       blue.withAlphaComponent(0)])!
+        let source = CGPoint(x: 512, y: 63)
+        glow.draw(fromCenter: source, radius: 0, toCenter: source, radius: 476, options: [])
+        NSColor.white.withAlphaComponent(0.14).setStroke()
+        tile.lineWidth = 12
         tile.stroke()
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 660, weight: .black), .foregroundColor: NSColor(srgbRed: 0.13, green: 0.16, blue: 0.13, alpha: 1)]
-        let mark = "V" as NSString
-        let measured = mark.size(withAttributes: attributes)
-        mark.draw(at: NSPoint(x: 494 - measured.width / 2, y: 540 - measured.height / 2), withAttributes: attributes)
+
+        // Same folded silhouette as ViperMark, in its 100-point coordinate space.
+        cg.translateBy(x: 242, y: 800)
+        cg.scaleBy(x: 5.4, y: -5.4)
+        let left = NSBezierPath()
+        left.move(to: .init(x: 0, y: 8))
+        left.line(to: .init(x: 29, y: 8))
+        left.line(to: .init(x: 61, y: 69))
+        left.line(to: .init(x: 50, y: 95))
+        left.line(to: .init(x: 42, y: 88))
+        left.close()
+        NSGradient(starting: .white, ending: NSColor(srgbRed: 0.52, green: 0.59, blue: 0.68, alpha: 1))!
+            .draw(in: left, angle: 58)
+        let right = NSBezierPath()
+        right.move(to: .init(x: 70, y: 8))
+        right.line(to: .init(x: 100, y: 8))
+        right.line(to: .init(x: 53, y: 93))
+        right.curve(to: .init(x: 42, y: 88), controlPoint1: .init(x: 50, y: 99), controlPoint2: .init(x: 46, y: 97))
+        right.line(to: .init(x: 36, y: 76))
+        right.close()
+        NSColor.white.setFill()
+        right.fill()
         NSGraphicsContext.restoreGraphicsState()
         let name = "icon_\(size)x\(size)\(scale == 2 ? "@2x" : "").png"
         try rep.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent(name))

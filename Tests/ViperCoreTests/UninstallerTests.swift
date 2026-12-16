@@ -69,8 +69,10 @@ final class UninstallerTests: XCTestCase {
         XCTAssertTrue(byName["Editor.app"]!.isRequired)
         for exact in ["com.vendor.editor.plist", "com.vendor.editor.1234-ABCD.plist", "com.vendor.editor", "com.vendor.editor.ShipIt"] {
             XCTAssertEqual(byName[exact]?.confidence, .exact, exact)
-            XCTAssertTrue(byName[exact]?.selectedByDefault == true, exact)
         }
+        XCTAssertFalse(byName["com.vendor.editor.plist"]!.selectedByDefault)
+        XCTAssertTrue(plan.items.filter { $0.kind == .appData || $0.kind == .preferences }.allSatisfy { !$0.selectedByDefault })
+        XCTAssertTrue(plan.items.filter { $0.kind == .caches }.allSatisfy(\.selectedByDefault))
         XCTAssertTrue(plan.items.contains { $0.url.path.hasSuffix("Containers/com.vendor.editor") && $0.warning?.contains("documents") == true })
         XCTAssertEqual(byName["ABCDE12345.com.vendor.editor"]?.confidence, .likely)
         XCTAssertEqual(byName["Editor"]?.confidence, .likely)
@@ -108,7 +110,8 @@ final class UninstallerTests: XCTestCase {
         let preferences = try make("Library/Preferences/com.vendor.editor.plist")
         let support = try make("Library/Application Support/Editor/settings.json").deletingLastPathComponent()
         let plan = try UninstallPlanner.plan(for: target, context: context([target]))
-        let selected = Set(plan.items.filter(\.selectedByDefault).map(\.id))
+        let selected = Set(plan.items.filter { $0.isRequired || StorageScanner.canonicalPath(of: $0.url) == StorageScanner.canonicalPath(of: preferences) }.map(\.id))
+        XCTAssertEqual(selected.count, 2)
         let outcomes = await UninstallExecutor.execute(plan, selected: selected, home: home, isRunning: { false }, trash: try fixtureTrash())
         XCTAssertEqual(outcomes.count, 2)
         XCTAssertTrue(outcomes.allSatisfy { $0.result.succeeded })
@@ -360,5 +363,13 @@ final class UninstallerTests: XCTestCase {
         let entries = RemovalTransactionJournal.load(from: journal)
         XCTAssertEqual(entries.first?.state, .inProgress)
         XCTAssertEqual(entries.first?.targets.first?.outcome, "Removed")
+    }
+
+    func testHomebrewAppNamesForSingleCaskReturnsDeclaredAppsOnly() throws {
+        let prefix = try make("brew", directory: true)
+        try Data(#"{"artifacts":[{"app":["Editor.app"]}]}"#.utf8).write(to: try make("brew/Caskroom/editor/.metadata/editor.json"))
+        try Data("app \"Other.app\"\n".utf8).write(to: try make("brew/Caskroom/other/.metadata/other.rb"))
+        XCTAssertEqual(UninstallPlanner.homebrewAppNames(for: "editor", prefixes: [prefix]), ["Editor.app"])
+        XCTAssertEqual(UninstallPlanner.homebrewAppNames(for: "../other", prefixes: [prefix]), [])
     }
 }

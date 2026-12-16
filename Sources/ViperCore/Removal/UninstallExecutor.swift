@@ -14,10 +14,22 @@ public struct RemovalOutcome: Identifiable, Hashable, Sendable {
     public let item: RemovalItem
     public var result: RemovalResult
     public var restored = false
+    public let trashIdentity: FileIdentity?
+
+    init(item: RemovalItem, result: RemovalResult) {
+        self.item = item
+        self.result = result
+        if case .removed(let url?) = result {
+            trashIdentity = FileIdentity.read(url)
+        } else {
+            trashIdentity = nil
+        }
+    }
 }
 
 public enum UninstallExecutor {
     public typealias Trasher = @Sendable (URL) throws -> URL?
+    public typealias ApplicationTrasher = @Sendable (URL) async throws -> URL?
     public typealias OutcomeRecorder = @Sendable (RemovalOutcome) async -> Bool
 
     public static let systemTrash: Trasher = { url in
@@ -57,6 +69,7 @@ public enum UninstallExecutor {
                                isRunning: @Sendable () async -> Bool,
                                mayContinue: @Sendable () async -> Bool = { true },
                                trash: Trasher = systemTrash,
+                               trashApplication: ApplicationTrasher? = nil,
                                uninstallPackage: @Sendable (PackageUninstall) async -> PackageProvider.UninstallOutcome = { await PackageProvider.uninstall($0) },
                                record: OutcomeRecorder = { _ in true },
                                progress: @Sendable (String) async -> Void = { _ in }) async -> [RemovalOutcome] {
@@ -74,7 +87,21 @@ public enum UninstallExecutor {
             first = .skipped(reason)
         } else {
             switch required.action {
-            case .trash: first = move(required, trash: trash)
+            case .trash:
+                if let trashApplication {
+                    do {
+                        let destination = try await trashApplication(required.url)
+                        var info = stat()
+                        if lstat(required.url.path, &info) == 0 || destination == nil {
+                            first = .failed("The Trash operation could not be verified. Review the app’s original location and the Trash before retrying. Related files were kept.")
+                        } else {
+                            first = .removed(trashURL: destination)
+                        }
+                    }
+                    catch { first = trashFailure(error) }
+                } else {
+                    first = move(required, trash: trash)
+                }
             case .packageUninstall(let request):
                 switch await uninstallPackage(request) {
                 case .removed:
@@ -116,13 +143,32 @@ public enum UninstallExecutor {
 
     public static func move(_ item: RemovalItem, trash: Trasher) -> RemovalResult {
         do { return .removed(trashURL: try trash(item.url)) }
-        catch {
-            let code = (error as NSError).code
-            if [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(code) || (error as NSError).domain == NSPOSIXErrorDomain {
-                return .failed("macOS didn’t allow this to be moved. Reveal it in Finder and drag it to the Trash; Finder can ask for your password.")
-            }
-            return .failed("It couldn’t be moved to the Trash: \(error.localizedDescription)")
+        catch { return trashFailure(error) }
+    }
+
+    private static func trashFailure(_ error: Error) -> RemovalResult {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+            return .skipped("The Trash operation was cancelled. This item was kept.")
         }
+        if [NSFileWriteNoPermissionError, NSFileReadNoPermissionError].contains(nsError.code) || nsError.domain == NSPOSIXErrorDomain {
+            return .failed("macOS didn’t allow this to be moved. Reveal it in Finder and drag it to the Trash; Finder can ask for your password.")
+        }
+        return .failed("It couldn’t be moved to the Trash: \(error.localizedDescription)")
+    }
+
+    /// Puts one recorded Trash copy back. Fails when the copy is gone or the original path is no longer empty.
+    @discardableResult
+    public static func restore(fromTrash trashPath: String, to originalPath: String, expected: FileIdentity, fileManager: FileManager = .default) -> Bool {
+        guard !trashPath.isEmpty, trashPath != originalPath else { return false }
+        let trash = URL(fileURLWithPath: trashPath)
+        let original = URL(fileURLWithPath: originalPath)
+        var info = stat()
+        guard FileIdentity.read(trash) == expected, lstat(original.path, &info) != 0, errno == ENOENT else { return false }
+        do {
+            try fileManager.moveItem(at: trash, to: original)
+            return true
+        } catch { return false }
     }
 
     /// Puts trashed items back where they were, when both the Trash copy exists and the original spot is still free.
@@ -130,13 +176,9 @@ public enum UninstallExecutor {
         outcomes.map { outcome in
             var outcome = outcome
             guard case .removed(let trashURL?) = outcome.result, !outcome.restored else { return outcome }
-            // lstat sees a symlink even when its target is missing. fileExists would follow it and look empty.
-            var info = stat()
-            guard lstat(trashURL.path, &info) == 0, lstat(outcome.item.url.path, &info) != 0 else { return outcome }
-            do {
-                try fileManager.moveItem(at: trashURL, to: outcome.item.url)
-                outcome.restored = true
-            } catch {}
+            guard let identity = outcome.trashIdentity else { return outcome }
+            outcome.restored = restore(fromTrash: trashURL.path, to: outcome.item.url.path,
+                                       expected: identity, fileManager: fileManager)
             return outcome
         }
     }

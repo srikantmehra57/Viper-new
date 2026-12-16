@@ -40,6 +40,11 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(PackageRequest(method: .homebrewCask, package: "firefox", runtime: brew)?.installArguments, ["install", "--cask", "firefox"])
         XCTAssertEqual(PackageRequest(method: .homebrewFormula, package: "python@3.13", runtime: brew)?.installArguments, ["install", "--formula", "python@3.13"])
         XCTAssertEqual(PackageRequest(method: .npm, package: "@vendor/tool", runtime: npm)?.installArguments, ["install", "--global", "@vendor/tool"])
+        let registry = try XCTUnwrap(URL(string: "https://registry.npmjs.org/"))
+        XCTAssertEqual(PackageRequest(method: .npm, package: "@vendor/tool", runtime: npm, registryURL: registry)?.installArguments,
+                       ["install", "--global", "@vendor/tool", "--registry=https://registry.npmjs.org/"])
+        XCTAssertNil(PackageRequest(method: .npm, package: "@vendor/tool", runtime: npm, registryURL: URL(string: "http://registry.example.com/")))
+        XCTAssertNil(PackageRequest(method: .npm, package: "@vendor/tool", runtime: npm, registryURL: URL(string: "https://user:pass@registry.npmjs.org/")))
         XCTAssertNil(PackageRequest(method: .npm, package: "tool", runtime: brew), "Runtime must match the provider")
         XCTAssertNil(PackageRequest(method: .appStore, package: "tool", runtime: brew))
         for name in ["--cask", "user/tap/app", "../x", "app name", "App;x", "git+https://x"] {
@@ -113,9 +118,26 @@ final class PackageProviderTests: XCTestCase {
         } catch {}
     }
 
+    func testLastUpdatedListsTheMostRecentDaysSuccessfulUpdatesOnce() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        func entry(_ name: String, _ outcome: String, _ offset: TimeInterval, id: String = "update:") -> InstallJournalEntry {
+            .init(date: day.addingTimeInterval(offset), appID: id + name, appName: name, source: "Homebrew", package: name, runtime: "/brew", outcome: outcome, version: "2", detail: "")
+        }
+        let entries = [entry("old", "Updated", -200_000), entry("gh", "Updated", 10), entry("node", "Update failed", 20),
+                       entry("gh", "Updated", 30), entry("wget", "Installed", 40, id: ""), entry("npm", "Updated", 50)]
+        let shown = InstallJournal.lastUpdated(entries, calendar: calendar)
+        XCTAssertEqual(shown.map(\.appName), ["npm", "gh"])
+        XCTAssertEqual(shown.last?.date, day.addingTimeInterval(30))
+        XCTAssertTrue(InstallJournal.lastUpdated([entry("node", "Update failed", 0)], calendar: calendar).isEmpty)
+    }
+
     func testInstalledPackageListsRejectUnexpectedNames() throws {
         let brew = PackageProvider.parseBrewList(Data("firefox 155.0.1\ngit 2.54.0 2.55.0\n--bad 1\nca-certificates 2026-08-13\n".utf8))
         XCTAssertEqual(brew, ["firefox": "155.0.1", "git": "2.55.0", "ca-certificates": "2026-08-13"])
+        // Homebrew does not list kept versions in order; the newest one is the installed version.
+        XCTAssertEqual(PackageProvider.parseBrewList(Data("node 26.11.1 26.9.0 26.10.0_1\n".utf8)), ["node": "26.11.1"])
         let npm = try PackageProvider.parseNpmList(Data(#"{"name":"lib","dependencies":{"npm":{"version":"11.19.1"},"@deepseek-ai/dsh":{"version":"0.1.5-rc.1"},"Bad Name":{"version":"1"}}}"#.utf8))
         XCTAssertEqual(npm, ["npm": "11.19.1", "@deepseek-ai/dsh": "0.1.5-rc.1"])
         XCTAssertEqual(try PackageProvider.parseNpmList(Data(#"{"name":"lib"}"#.utf8)), [:])
@@ -171,10 +193,10 @@ final class InstallPlannerTests: XCTestCase {
     }
 
     private func metadata(_ key: String, name: String, version: String = "1.0", admin: Bool = false, found: Bool = true, deprecated: Bool = false,
-                          minimum: String? = nil, node: String? = nil, dependencies: [String] = []) -> PackageMetadata {
+                          minimum: String? = nil, node: String? = nil, dependencies: [String] = [], registryURL: URL? = nil) -> PackageMetadata {
         PackageMetadata(key: key, found: found, canonicalName: found ? name : nil, version: version, minimumMacOS: minimum, appleSiliconOnly: false, appNames: [],
                         requiresAdministrator: admin, deprecated: deprecated, disabled: false, dependencies: dependencies, nodeRequirement: node,
-                        runsInstallScripts: false, checkedAt: Date())
+                        runsInstallScripts: false, checkedAt: Date(), registryURL: registryURL)
     }
 
     private func app(_ name: String, bundle: String) -> InstalledApplication {
@@ -240,10 +262,11 @@ final class InstallPlannerTests: XCTestCase {
         let agent = entry("agent", method: .npm)
         let duplicate = entry("firefox-copy", package: "firefox")
         let unverified = entry("vlc")
+        let registry = try XCTUnwrap(URL(string: "https://registry.npmjs.org/"))
         let data = [
             "homebrewCask:firefox": metadata("homebrewCask:firefox", name: "firefox", version: "155.0"),
             "homebrewFormula:git": metadata("homebrewFormula:git", name: "git", dependencies: ["gettext", "pcre2"]),
-            "npm:agent": metadata("npm:agent", name: "agent")
+            "npm:agent": metadata("npm:agent", name: "agent", registryURL: registry)
         ]
         let plan = InstallPlanner.plan(selection: [agent, firefox, firefox, git, duplicate, unverified], environment: environment(formulae: ["pcre2": "10"]), metadata: data, npmRuntime: nil)
         XCTAssertEqual(plan.map(\.id), ["git", "firefox", "firefox-copy", "vlc", "agent"])
@@ -256,6 +279,19 @@ final class InstallPlannerTests: XCTestCase {
         guard case .blocked = plan[3].decision else { return XCTFail("Unverified packages must not install") }
         guard case .install(let npmRequest) = plan[4].decision else { return XCTFail("npm package should install") }
         XCTAssertEqual(npmRequest.runtime, npm)
+        XCTAssertEqual(npmRequest.registryURL, registry)
+        XCTAssertTrue(plan[4].details.contains { $0.contains(registry.absoluteString) })
+    }
+
+    func testPlanBlocksNpmInstallWithoutVerifiedRegistry() {
+        let agent = entry("agent", method: .npm)
+        let missingRegistry = metadata("npm:agent", name: "agent")
+        let blockedMissing = InstallPlanner.plan(selection: [agent], environment: environment(), metadata: ["npm:agent": missingRegistry], npmRuntime: npm)
+        guard case .blocked = blockedMissing.first?.decision else { return XCTFail("npm install without registryURL must be blocked") }
+
+        let insecureRegistry = metadata("npm:agent", name: "agent", registryURL: URL(string: "http://registry.example.com/"))
+        let blockedInsecure = InstallPlanner.plan(selection: [agent], environment: environment(), metadata: ["npm:agent": insecureRegistry], npmRuntime: npm)
+        guard case .blocked = blockedInsecure.first?.decision else { return XCTFail("npm install with insecure registryURL must be blocked") }
     }
 }
 

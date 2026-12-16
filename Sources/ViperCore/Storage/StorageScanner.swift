@@ -38,8 +38,10 @@ public enum StorageScanner {
         var allocated: Int64 = 0
         var categories: [StorageCategory: Int64] = [:]
         var folderTotals: [String: (files: Int, allocated: Int64)] = [:]
-        var largest: [StorageFile] = []
-        var rootLargest: [StorageFile] = []
+        var largest = LargestFiles(limit: min(max(largestFileLimit, 1), 5_000))
+        var oldest = OldestFiles(limit: min(max(largestFileLimit, 1), 5_000))
+        var rootLargest = LargestFiles(limit: 6)
+        let prefix = root.path == "/" ? "/" : root.path + "/"
         var links = 0
         var cloud = 0
         var duplicates = 0
@@ -48,70 +50,86 @@ public enum StorageScanner {
         let excludedPaths = excludedFolders.map { Self.canonicalPath(of: $0.standardizedFileURL) }
         var lastUpdate = ContinuousClock.now
 
-        while let url = iterator.nextObject() as? URL {
+        enum Step { case advance, emitProgress(String), finished }
+        // Foundation's enumerator and resource values autorelease; the pool keeps footprint flat even
+        // when the caller's progress callback never suspends the task.
+        scanLoop: while true {
             try Task.checkCancellation()
-            if excludedPaths.contains(where: { url.path == $0 || url.path.hasPrefix($0 + "/") }) {
-                iterator.skipDescendants()
-                continue
-            }
-            do {
-                let values = try url.resourceValues(forKeys: keys)
-                if values.isSymbolicLink == true {
-                    links += 1
+            let step = autoreleasepool { () -> Step in
+                guard let url = iterator.nextObject() as? URL else { return .finished }
+                if excludedPaths.contains(where: { url.path == $0 || url.path.hasPrefix($0 + "/") }) {
                     iterator.skipDescendants()
-                    continue
+                    return .advance
                 }
-                if values.isUbiquitousItem == true && values.ubiquitousItemDownloadingStatus == .notDownloaded {
-                    cloud += 1
-                    iterator.skipDescendants()
-                    continue
-                }
-                var info = stat()
-                guard lstat(url.path, &info) == 0 else { errors.record(url.path); continue }
-                // A second link check handles entries changed after resource-value lookup.
-                if (info.st_mode & S_IFMT) == S_IFLNK {
-                    links += 1
-                    iterator.skipDescendants()
-                    continue
-                }
-                if info.st_dev != rootInfo.st_dev {
-                    volumes += 1
-                    iterator.skipDescendants()
-                    continue
-                }
-                // lstat is authoritative. Resource values can be missing for a file that is still a regular file.
-                guard (info.st_mode & S_IFMT) == S_IFREG else { continue }
-                if info.st_nlink > 1 {
-                    guard identities.insert(HardLinkIdentity(device: info.st_dev, inode: info.st_ino)).inserted else {
-                        duplicates += 1
-                        continue
+                do {
+                    let values = try url.resourceValues(forKeys: keys)
+                    if values.isSymbolicLink == true {
+                        links += 1
+                        iterator.skipDescendants()
+                        return .advance
                     }
+                    if values.isUbiquitousItem == true && values.ubiquitousItemDownloadingStatus == .notDownloaded {
+                        cloud += 1
+                        iterator.skipDescendants()
+                        return .advance
+                    }
+                    var info = stat()
+                    guard lstat(url.path, &info) == 0 else { errors.record(url.path); return .advance }
+                    // A second link check handles entries changed after resource-value lookup.
+                    if (info.st_mode & S_IFMT) == S_IFLNK {
+                        links += 1
+                        iterator.skipDescendants()
+                        return .advance
+                    }
+                    if info.st_dev != rootInfo.st_dev {
+                        volumes += 1
+                        iterator.skipDescendants()
+                        return .advance
+                    }
+                    // lstat is authoritative. Resource values can be missing for a file that is still a regular file.
+                    guard (info.st_mode & S_IFMT) == S_IFREG else { return .advance }
+                    if info.st_nlink > 1 {
+                        guard identities.insert(HardLinkIdentity(device: info.st_dev, inode: info.st_ino)).inserted else {
+                            duplicates += 1
+                            return .advance
+                        }
+                    }
+                    let logicalSize = max(0, Int64(info.st_size))
+                    let allocatedSize = max(0, Int64(info.st_blocks) * 512)
+                    let relative = String(url.path.dropFirst(prefix.count))
+                    let category = StorageCategory.classify(url, relativePath: relative)
+                    files += 1
+                    logical += logicalSize
+                    allocated += allocatedSize
+                    categories[category, default: 0] += allocatedSize
+                    if relative.contains("/"), let top = relative.split(separator: "/", maxSplits: 1).first {
+                        var total = folderTotals[String(top)] ?? (0, 0)
+                        total.files += 1
+                        total.allocated += allocatedSize
+                        folderTotals[String(top)] = total
+                    }
+                    let identity = FileIdentity.snapshot(info)
+                    let modified = FileIdentity.date(seconds: Int64(info.st_mtimespec.tv_sec), nanoseconds: Int64(info.st_mtimespec.tv_nsec))
+                    let opened = FileIdentity.date(seconds: Int64(info.st_atimespec.tv_sec), nanoseconds: Int64(info.st_atimespec.tv_nsec))
+                    let file = StorageFile(url: url, logicalBytes: logicalSize, allocatedBytes: allocatedSize, category: category,
+                                           identity: identity, modified: modified, opened: opened)
+                    largest.insert(file)
+                    oldest.insert(file)
+                    if !relative.contains("/") { rootLargest.insert(file) }
+                    if lastUpdate.duration(to: .now) >= .milliseconds(150) {
+                        return .emitProgress(url.deletingLastPathComponent().lastPathComponent)
+                    }
+                } catch {
+                    errors.record(url.path)
                 }
-                let logicalSize = max(0, Int64(info.st_size))
-                let allocatedSize = max(0, Int64(info.st_blocks) * 512)
-                let prefix = root.path == "/" ? "/" : root.path + "/"
-                let relative = String(url.path.dropFirst(prefix.count))
-                let category = StorageCategory.classify(url, relativePath: relative)
-                files += 1
-                logical += logicalSize
-                allocated += allocatedSize
-                categories[category, default: 0] += allocatedSize
-                if relative.contains("/"), let top = relative.split(separator: "/", maxSplits: 1).first {
-                    var total = folderTotals[String(top)] ?? (0, 0)
-                    total.files += 1
-                    total.allocated += allocatedSize
-                    folderTotals[String(top)] = total
-                }
-                let file = StorageFile(url: url, logicalBytes: logicalSize, allocatedBytes: allocatedSize, category: category)
-                let resultLimit = min(max(largestFileLimit, 1), 5_000)
-                insertLargest(file, into: &largest, limit: resultLimit)
-                if !relative.contains("/") { insertLargest(file, into: &rootLargest, limit: 6) }
-                if lastUpdate.duration(to: .now) >= .milliseconds(150) {
-                    await onProgress(ScanProgress(files: files, allocatedBytes: allocated, currentFolder: url.deletingLastPathComponent().lastPathComponent))
-                    lastUpdate = .now
-                }
-            } catch {
-                errors.record(url.path)
+                return .advance
+            }
+            switch step {
+            case .finished: break scanLoop
+            case .advance: continue
+            case .emitProgress(let folder):
+                await onProgress(ScanProgress(files: files, allocatedBytes: allocated, currentFolder: folder))
+                lastUpdate = .now
             }
         }
         try Task.checkCancellation()
@@ -119,26 +137,16 @@ public enum StorageScanner {
             .sorted { $0.allocatedBytes == $1.allocatedBytes ? $0.name < $1.name : $0.allocatedBytes > $1.allocatedBytes }
         return ScanResult(
             root: root, completedAt: Date(), files: files, logicalBytes: logical,
-            allocatedBytes: allocated, categories: categories, largestFiles: largest,
-            largestRootFiles: rootLargest, largestFolders: Array(folders.prefix(12)),
+            allocatedBytes: allocated, categories: categories, largestFiles: largest.sorted,
+            largestRootFiles: rootLargest.sorted, largestFolders: Array(folders.prefix(12)),
             skippedLinks: links, skippedCloudItems: cloud, duplicateHardLinks: duplicates,
-            unreadableCount: errors.count, unreadableExamples: errors.examples, omittedVolumes: volumes
+            unreadableCount: errors.count, unreadableExamples: errors.examples, omittedVolumes: volumes,
+            oldestFiles: oldest.sorted
         )
     }
 
-    /// Keeps the largest files in order without sorting the whole list on every hit.
-    static func insertLargest(_ file: StorageFile, into largest: inout [StorageFile], limit: Int) {
-        let belongsBefore: (StorageFile) -> Bool = { existing in
-            file.allocatedBytes > existing.allocatedBytes || (file.allocatedBytes == existing.allocatedBytes && file.url.path < existing.url.path)
-        }
-        guard largest.count < limit || belongsBefore(largest[largest.count - 1]) else { return }
-        let index = largest.firstIndex(where: belongsBefore) ?? largest.count
-        largest.insert(file, at: index)
-        if largest.count > limit { largest.removeLast() }
-    }
-
     /// The resolved form the enumerator yields, including firmlinks like /var → /private/var that `resolvingSymlinksInPath` leaves alone.
-    static func canonicalPath(of url: URL) -> String {
+    public static func canonicalPath(of url: URL) -> String {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard realpath(url.path, &buffer) != nil else { return url.path }
         return String(cString: buffer)

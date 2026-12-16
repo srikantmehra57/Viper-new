@@ -42,4 +42,44 @@ final class RemovalPolicyTests: XCTestCase {
             return XCTFail("Symlinks must not bypass protection")
         }
     }
+
+    func testAdditionalCredentialAndTrashLocationsAreProtected() {
+        for suffix in [".kube/config", ".docker/config.json", ".netrc", ".npmrc", ".zsh_history", ".Trash/deleted.txt"] {
+            guard case .protected = RemovalPolicy.assess(home.appendingPathComponent(suffix), home: home) else {
+                return XCTFail("Expected \(suffix) to be protected")
+            }
+        }
+        guard case .reviewRequired = RemovalPolicy.assess(home.appendingPathComponent(".netrc_backup"), home: home) else {
+            return XCTFail("Exact component boundaries must not over-block non-sensitive names")
+        }
+    }
+
+    func testPhotosLibraryInternalsAreProtected() {
+        for suffix in [
+            "Pictures/Photos Library.photoslibrary",
+            "Pictures/Photos Library.photoslibrary/originals/photo.jpg",
+            "Documents/Backup.photoslibrary/database/db"
+        ] {
+            guard case .protected = RemovalPolicy.assess(home.appendingPathComponent(suffix), home: home) else {
+                return XCTFail("Expected \(suffix) to be protected")
+            }
+        }
+        guard case .reviewRequired = RemovalPolicy.assess(home.appendingPathComponent("Documents/Photos.photoslibrary.zip"), home: home) else {
+            return XCTFail("Archive outside a Photos library should still only require review")
+        }
+    }
+
+    func testCaseInsensitiveAPFSPathsAreProtected() {
+        for suffix in [
+            "library/Preferences/app.plist",
+            ".SSH/id_ed25519",
+            ".Kube/config",
+            ".TRASH/item",
+            "Pictures/Family.PhotosLibrary/originals/1.jpg"
+        ] {
+            guard case .protected = RemovalPolicy.assess(home.appendingPathComponent(suffix), home: home) else {
+                return XCTFail("Expected case-variant \(suffix) to be protected")
+            }
+        }
+    }
 }
